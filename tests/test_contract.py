@@ -92,6 +92,280 @@ def test_frame_reader_rejects_paths_outside_flight_directory(tmp_path: Path) -> 
         list(iter_flight_frames_paired(flight))
 
 
+@pytest.mark.parametrize("damage", ["packet", "frame"])
+def test_ts_frame_reader_rejects_corrupt_packet_or_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    """标定拒绝解码器错误隐藏后仍产出的损坏 TS 图像。"""
+    from fractions import Fraction
+
+    from airdrop_calibration.flight_log import TsFrameReader
+
+    class Frame:
+        pts = 0
+        time_base = Fraction(1, 30)
+        is_corrupt = damage == "frame"
+
+        def to_ndarray(self, *, format: str) -> np.ndarray:
+            assert format == "bgr24"
+            return np.zeros((2, 2, 3), dtype=np.uint8)
+
+    class Packet:
+        size = 1
+        is_corrupt = damage == "packet"
+        pts = 0
+
+        def decode(self) -> list[Frame]:
+            if damage == "packet":
+                pytest.fail("损坏包不应继续解码")
+            return [Frame()]
+
+    class Stream:
+        time_base = Fraction(1, 30)
+
+    class Container:
+        streams = type("Streams", (), {"video": [Stream()]})()
+
+        def seek(self, *args, **kwargs) -> None:
+            del args, kwargs
+
+        def demux(self, stream):
+            del stream
+            yield Packet()
+
+        def close(self) -> None:
+            return
+
+    video = tmp_path / "video"
+    video.mkdir()
+    (video / "segment-000001.ts").write_bytes(b"ts")
+    (video / "segment-000001.rap.jsonl").write_text(
+        '{"pts":0,"dts":0,"time_base_num":1,"time_base_den":30}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("av.open", lambda *args, **kwargs: Container())
+    record = {
+        "segment": 1,
+        "media_pts": 0,
+        "time_base_num": 1,
+        "time_base_den": 30,
+        "width": 2,
+        "height": 2,
+    }
+    with TsFrameReader(video) as reader, pytest.raises(ValueError, match="标记为损坏"):
+        reader.read(record)
+
+
+def test_ts_frame_reader_decodes_delayed_frame_from_zero_length_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """零长度 flush 包仍须释放编码器延迟帧。"""
+    from fractions import Fraction
+
+    from airdrop_calibration.flight_log import TsFrameReader
+
+    class Frame:
+        time_base = Fraction(1, 30)
+        is_corrupt = False
+
+        def __init__(self, pts: int) -> None:
+            self.pts = pts
+
+        def to_ndarray(self, *, format: str) -> np.ndarray:
+            assert format == "bgr24"
+            return np.full((2, 2, 3), self.pts, dtype=np.uint8)
+
+    class Packet:
+        def __init__(self, size: int, frame: Frame) -> None:
+            self.size = size
+            self.frame = frame
+            self.is_corrupt = size == 0
+            self.pts = frame.pts
+
+        def decode(self) -> list[Frame]:
+            return [self.frame]
+
+    class Stream:
+        time_base = Fraction(1, 30)
+
+    flush_packet = Packet(0, Frame(1))
+
+    class Container:
+        streams = type("Streams", (), {"video": [Stream()]})()
+
+        def seek(self, *args, **kwargs) -> None:
+            del args, kwargs
+
+        def demux(self, stream):
+            del stream
+            yield Packet(1, Frame(0))
+            yield flush_packet
+
+        def close(self) -> None:
+            return
+
+    video = tmp_path / "video"
+    video.mkdir()
+    (video / "segment-000001.ts").write_bytes(b"ts")
+    (video / "segment-000001.rap.jsonl").write_text(
+        '{"pts":0,"dts":0,"time_base_num":1,"time_base_den":30}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("av.open", lambda *args, **kwargs: Container())
+    base_record = {
+        "segment": 1,
+        "time_base_num": 1,
+        "time_base_den": 30,
+        "width": 2,
+        "height": 2,
+    }
+    with TsFrameReader(video) as reader:
+        first = reader.read({**base_record, "media_pts": 0})
+        delayed = reader.read({**base_record, "media_pts": 1})
+    assert np.all(first == 0)
+    assert np.all(delayed == 1)
+    assert flush_packet.size == 0 and flush_packet.is_corrupt
+
+
+def _make_ts_flight(tmp_path: Path, *, corrupt_middle_pts: bool = False) -> Path:
+    """写入可重复读取的真实 H.264 TS 与标定索引。"""
+    av = pytest.importorskip("av")
+
+    flight = tmp_path / "flight"
+    video = flight / "video"
+    video.mkdir(parents=True)
+    video_path = video / "segment-000001.ts"
+    output = av.open(str(video_path), mode="w", format="mpegts")
+    stream = output.add_stream("libx264", rate=12)
+    stream.width = 64
+    stream.height = 48
+    stream.pix_fmt = "yuv420p"
+    stream.codec_context.gop_size = 12
+    stream.codec_context.max_b_frames = 0
+    for index in range(12):
+        pixels = np.full((48, 64, 3), index * 15, dtype=np.uint8)
+        frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+        frame.pts = index
+        for packet in stream.encode(frame):
+            output.mux(packet)
+    for packet in stream.encode():
+        output.mux(packet)
+    output.close()
+
+    rap_rows = []
+    index_rows = []
+    source = av.open(str(video_path), mode="r")
+    source_stream = source.streams.video[0]
+    for packet in source.demux(source_stream):
+        if packet.size and packet.is_keyframe and packet.pts is not None and packet.dts is not None:
+            packet_time_base = packet.time_base or source_stream.time_base
+            rap_rows.append(
+                {
+                    "pts": packet.pts,
+                    "dts": packet.dts,
+                    "time_base_num": packet_time_base.numerator,
+                    "time_base_den": packet_time_base.denominator,
+                }
+            )
+    source.close()
+
+    decoded = av.open(str(video_path), mode="r")
+    decoded_stream = decoded.streams.video[0]
+    for frame_index, frame in enumerate(decoded.decode(decoded_stream)):
+        frame_time_base = frame.time_base or decoded_stream.time_base
+        media_pts = int(frame.pts)
+        if corrupt_middle_pts and frame_index == 2:
+            media_pts += 1
+        index_rows.append(
+            {
+                "filename": f"ts:{frame_index}",
+                "capture_timestamp": frame_index / 12,
+                "received_timestamp": frame_index / 12 + 0.1,
+                "lag": 0.1,
+                "bytes": 1,
+                "storage": "ts",
+                "segment": 1,
+                "media_pts": media_pts,
+                "time_base_num": frame_time_base.numerator,
+                "time_base_den": frame_time_base.denominator,
+                "width": frame.width,
+                "height": frame.height,
+            }
+        )
+    decoded.close()
+    assert len(index_rows) == 12
+    assert rap_rows
+    (video_path.with_suffix(".rap.jsonl")).write_text(
+        "".join(json.dumps(row) + "\n" for row in rap_rows), encoding="utf-8"
+    )
+    (flight / "frames_index.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in index_rows), encoding="utf-8"
+    )
+    (flight / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    (flight / "telemetry.jsonl").write_text("", encoding="utf-8")
+    return flight
+
+
+def test_ts_frame_reader_reuses_one_decode_cursor_for_contiguous_gop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """连续读取同一 GOP 只打开和 seek 一次。"""
+    av = pytest.importorskip("av")
+    from airdrop_calibration.flight_log import iter_flight_frames_paired
+
+    flight = _make_ts_flight(tmp_path)
+    open_calls = 0
+    real_open = av.open
+
+    def count_open(*args, **kwargs):
+        nonlocal open_calls
+        open_calls += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(av, "open", count_open)
+    frames = list(iter_flight_frames_paired(flight))
+    assert len(frames) == 12
+    assert open_calls == 1
+
+
+@pytest.mark.parametrize("consumer", ["validator", "paired_iterator"])
+def test_ts_missing_middle_frame_then_valid_frame_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, consumer: str
+) -> None:
+    """读取坏目标后重开解码器，后续好帧应揭示中间缺口。"""
+    import av
+
+    from airdrop_calibration import calibrate
+    from airdrop_calibration.flight_log import iter_flight_frames_paired
+
+    flight = _make_ts_flight(tmp_path, corrupt_middle_pts=True)
+    open_calls = 0
+    real_open = av.open
+
+    def count_open(*args, **kwargs):
+        nonlocal open_calls
+        open_calls += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(av, "open", count_open)
+
+    def consume_frames() -> None:
+        if consumer == "validator":
+            calibrate._validate_full_update_capture(flight, [])
+        else:
+            list(iter_flight_frames_paired(flight))
+
+    with pytest.raises(ValueError) as exc_info:
+        consume_frames()
+    expected_message = (
+        "坏帧之后仍有可解码帧" if consumer == "validator" else "坏 TS 帧之后仍有可用帧"
+    )
+    assert expected_message in str(exc_info.value)
+    assert open_calls == 2
+
+
 def test_frame_reader_rejects_absolute_paths_even_inside_frames(tmp_path: Path) -> None:
     """相对路径契约在 Windows 盘符、UNC 与目录内绝对路径下都一致。"""
     from airdrop_calibration.flight_log import iter_flight_frames_paired

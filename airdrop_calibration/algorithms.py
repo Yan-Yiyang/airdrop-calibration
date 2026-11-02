@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_left
 from collections.abc import Callable, Sequence
+from itertools import pairwise
 
 import numpy as np
 
@@ -573,6 +574,7 @@ def estimate_lag_by_correlation(
     *,
     search_s: float = LAG_SEARCH_S,
     step_s: float = LAG_STEP_S,
+    strict_overlap: bool = False,
 ) -> LagResult:
     """互相关求"画面比遥测晚多少秒"。
 
@@ -581,6 +583,11 @@ def estimate_lag_by_correlation(
     """
     if camera_speeds.size < 3 or body_speeds.size < 3:
         return LagResult(lag_s=float("nan"), peak=float("nan"), samples=0)
+
+    if strict_overlap:
+        return _estimate_lag_on_common_window(
+            camera_times, camera_speeds, body_times, body_speeds, search_s=search_s, step_s=step_s
+        )
 
     base = min(float(camera_times[0]), float(body_times[0]))
     cam_t = camera_times - base
@@ -640,6 +647,71 @@ def estimate_lag_by_correlation(
     )
 
 
+def _estimate_lag_on_common_window(
+    camera_times: np.ndarray,
+    camera_speeds: np.ndarray,
+    body_times: np.ndarray,
+    body_speeds: np.ndarray,
+    *,
+    search_s: float,
+    step_s: float,
+) -> LagResult:
+    """异常记录的每个候选时差均只比较同一共同覆盖窗内的真实数据。"""
+    invalid = LagResult(lag_s=float("nan"), peak=float("nan"), samples=0)
+    if not math.isfinite(search_s) or not math.isfinite(step_s) or search_s < 0 or step_s <= 0:
+        return invalid
+    if (
+        any(
+            not np.all(np.isfinite(values))
+            for values in (camera_times, camera_speeds, body_times, body_speeds)
+        )
+        or np.any(np.diff(camera_times) <= 0)
+        or np.any(np.diff(body_times) <= 0)
+    ):
+        return invalid
+    if np.any(np.diff(camera_times) > 0.5) or np.any(np.diff(body_times) > 0.5):
+        return invalid
+    base = min(float(camera_times[0]), float(body_times[0]))
+    cam_t = camera_times - base
+    body_t = body_times - base
+    start = max(float(body_t[0]), float(cam_t[0]) + search_s)
+    end = min(float(body_t[-1]), float(cam_t[-1]) - search_s)
+    if end <= start:
+        return invalid
+    count = min(2000, int((end - start) / max(step_s, 1e-3)) + 1)
+    if count < 3:
+        return invalid
+    grid = np.linspace(start, end, count)
+    body = np.interp(grid, body_t, body_speeds)
+    body -= body.mean()
+    body_norm = float(np.linalg.norm(body))
+    if body_norm < 1e-9:
+        return invalid
+    shifts = np.arange(-search_s, search_s + 1e-12, step_s)
+    correlations: list[float] = []
+    for lag in shifts:
+        cam = np.interp(grid + lag, cam_t, camera_speeds)
+        cam -= cam.mean()
+        norm = float(np.linalg.norm(cam)) * body_norm
+        correlations.append(float(np.dot(cam, body) / norm) if norm > 1e-9 else float("nan"))
+    if not correlations or not np.all(np.isfinite(correlations)):
+        return invalid
+    values = np.asarray(correlations)
+    best = int(np.argmax(values))
+    lag = float(shifts[best])
+    if 0 < best < len(values) - 1:
+        left, middle, right = values[best - 1 : best + 2]
+        denominator = left - 2.0 * middle + right
+        if abs(denominator) > 1e-12:
+            lag += float(0.5 * (left - right) / denominator * step_s)
+    return LagResult(
+        lag_s=lag,
+        peak=float(values[best]),
+        samples=count,
+        curve=[(float(shift), float(value)) for shift, value in zip(shifts, values, strict=True)],
+    )
+
+
 def measure_frame_telemetry_lag(
     received_times: Sequence[float],
     capture_times: Sequence[float],
@@ -649,6 +721,7 @@ def measure_frame_telemetry_lag(
     baseline_s: float,
     search_s: float = LAG_SEARCH_S,
     step_s: float = LAG_STEP_S,
+    strict_overlap: bool = False,
 ) -> LagMeasurement:
     """第 2 步：同一批棋盘格旋转，在**两条时间轴**上各测一次，并互核。
 
@@ -686,15 +759,39 @@ def measure_frame_telemetry_lag(
         [rotation for _, rotation in paired_body],
     )
     received_t, received_w = angular_speed_from_poses(received_times, board_rotations)
+    if strict_overlap and any(
+        later - earlier <= 0 or later - earlier > 0.5 for earlier, later in pairwise(received_times)
+    ):
+        return LagMeasurement(
+            absolute=LagResult(lag_s=float("nan"), peak=float("nan"), samples=0),
+            residual=None,
+            baseline_s=float(baseline_s),
+            cross_check_ok=False,
+        )
     absolute = estimate_lag_by_correlation(
-        received_t, received_w, body_times, body_speeds, search_s=search_s, step_s=step_s
+        received_t,
+        received_w,
+        body_times,
+        body_speeds,
+        search_s=search_s,
+        step_s=step_s,
+        strict_overlap=strict_overlap,
     )
     residual: LagResult | None = None
     cross_check_ok = False
-    if capture_times:
+    capture_axis_valid = not strict_overlap or all(
+        0 < later - earlier <= 0.5 for earlier, later in pairwise(capture_times)
+    )
+    if capture_times and capture_axis_valid:
         capture_t, capture_w = angular_speed_from_poses(capture_times, board_rotations)
         residual = estimate_lag_by_correlation(
-            capture_t, capture_w, body_times, body_speeds, search_s=search_s, step_s=step_s
+            capture_t,
+            capture_w,
+            body_times,
+            body_speeds,
+            search_s=search_s,
+            step_s=step_s,
+            strict_overlap=strict_overlap,
         )
         if absolute.ok and residual.ok:
             cross_check_ok = bool(

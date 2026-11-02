@@ -1278,7 +1278,7 @@ def _write_calibration_flight(
 
 
 def test_calibration_default_covers_frames_after_old_200_frame_prefix(
-    workdir: Path, monkeypatch: pytest.MonkeyPatch
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """完整性、检测和位姿三阶段图像驻留峰值保持常数级。"""
     import weakref
@@ -1300,6 +1300,9 @@ def test_calibration_default_covers_frames_after_old_200_frame_prefix(
         "telemetry_dropped": 0,
         "telemetry_write_errors": 0,
         "telemetry_pending": 0,
+        "detections": 0,
+        "drops": 0,
+        "frame_write_errors": 0,
         "frame_encode_errors": 0,
         "finalize_errors": 0,
         "frames_skipped": 0,
@@ -1307,6 +1310,14 @@ def test_calibration_default_covers_frames_after_old_200_frame_prefix(
         "events": 0,
     }
     (flight_dir / "events.jsonl").write_text(json.dumps(stopped) + "\n", encoding="utf-8")
+
+    from airdrop_calibration.flight_log import iter_flight_frames_paired
+
+    with caplog.at_level("WARNING", logger="calibrate"):
+        frames = list(iter_flight_frames_paired(flight_dir))
+    assert len(frames) == count
+    assert "完整性计数异常" not in caplog.text
+    del frames
 
     live_images: list[weakref.ReferenceType[np.ndarray]] = []
     peak_live = 0
@@ -1432,6 +1443,15 @@ def test_calibrate_payload_records_lever_arm_against_measured_value(
     flight_dir.mkdir()
     measured = (0.05, -0.04, 0.08)
     monkeypatch.setattr(calibrate_module, "MEASURED_T_BC", measured)
+    original_timeline = calibrate_module.SourceTimeline
+    timeline_calls = 0
+
+    def track_timeline(*args, **kwargs):
+        nonlocal timeline_calls
+        timeline_calls += 1
+        return original_timeline(*args, **kwargs)
+
+    monkeypatch.setattr(calibrate_module, "SourceTimeline", track_timeline)
 
     # 合成标定流程使用可由方格相位定向的棋盘尺寸。
     _write_calibration_flight(flight_dir, pattern_size=ORIENTABLE_PATTERN, position_available=False)
@@ -1458,6 +1478,239 @@ def test_calibrate_payload_records_lever_arm_against_measured_value(
     # capture 轴残差 = 绝对量 − 基准 ≈ 0（两条轴互核通过）
     assert time_offset["lag_residual_on_capture_axis_s"] == pytest.approx(0.0, abs=0.02)
     assert time_offset["cross_check_ok"] is True
+    assert timeline_calls >= 1
+
+
+def test_incomplete_capture_calibrates_intrinsics_only(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """异常航次仍提供内参，但不从未验证的全量遥测估计时延或外参。"""
+    from airdrop_calibration.models import IntrinsicsResult
+
+    flight_dir = workdir / "incomplete-calibration"
+    _write_calibration_flight(
+        flight_dir, count=6, pattern_size=ORIENTABLE_PATTERN, position_available=True
+    )
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    telemetry_path = flight_dir / "telemetry.jsonl"
+    telemetry_lines = telemetry_path.read_text(encoding="utf-8").splitlines()
+    telemetry_lines.insert(2, "{broken}")
+    telemetry_path.write_text("\n".join(telemetry_lines) + "\n", encoding="utf-8")
+
+    def fake_intrinsics(observations, **kwargs) -> IntrinsicsResult:
+        del kwargs
+        return IntrinsicsResult(
+            camera_matrix=np.eye(3),
+            dist_coeffs=np.zeros(5),
+            image_size=TRUE_SIZE,
+            rms=0.0,
+            views=len(observations),
+        )
+
+    monkeypatch.setattr(
+        calibrate_module,
+        "detect_corners",
+        lambda image, pattern: np.zeros((pattern[0] * pattern[1], 1, 2), dtype=np.float32),
+    )
+    monkeypatch.setattr(calibrate_module, "run_intrinsics_from_corners", fake_intrinsics)
+    monkeypatch.setattr(
+        calibrate_module,
+        "solve_board_pose",
+        lambda *args, **kwargs: pytest.fail("异常航次不应进行第二遍姿态分析"),
+    )
+    monkeypatch.setattr(
+        calibrate_module,
+        "SourceTimeline",
+        lambda *args, **kwargs: pytest.fail("异常航次不应构造遥测时间线"),
+    )
+
+    with caplog.at_level("WARNING", logger="calibrate"):
+        payload = calibrate(flight_dir, pattern_size=ORIENTABLE_PATTERN, square_size=SQUARE)
+
+    assert payload["camera_matrix"] == np.eye(3).tolist()
+    assert payload["meta"]["intrinsics"]["views"] == 6
+    assert payload["meta"]["frame_analysis"]["analyzed_frames"] == 6
+    assert payload["telemetry_lag"] is None
+    assert payload["R_bc"] is None
+    assert payload["meta"]["extrinsics"] is None
+    assert payload["meta"]["translation_diagnostic"]["status"] == "skipped"
+    assert (
+        payload["meta"]["translation_diagnostic"]["reason"]
+        == "incomplete_capture_time_window_unverified"
+    )
+    derived = payload["meta"]["telemetry_quality"]["derived_calibration"]
+    assert derived["status"] == "skipped"
+    assert derived["time_offset"] == "skipped"
+    assert derived["rotation_extrinsics"] == "skipped"
+    assert derived["translation_estimate"] == "skipped"
+    assert "跳过时延估计" in caplog.text
+    assert "跳过旋转和平移外参" in caplog.text
+
+
+@pytest.mark.parametrize("true_lag", [0.17, -0.17])
+def test_incomplete_common_window_recovers_known_lag_without_extrapolation(true_lag: float) -> None:
+    """两轴覆盖范围不同，公共窗仍恢复注入时差，覆盖不足时拒绝估计。"""
+    body_time = np.arange(0.0, 8.0, 0.02)
+    camera_time = np.arange(0.9, 7.3, 0.02)
+
+    def waveform(time: np.ndarray) -> np.ndarray:
+        return np.sin(time * 2.1) + 0.4 * np.cos(time * 4.3) + 0.2 * np.sin(time * 7.1)
+
+    body = waveform(body_time)
+    camera = waveform(camera_time - true_lag)
+    result = estimate_lag_by_correlation(
+        camera_time, camera, body_time, body, search_s=0.4, step_s=0.005, strict_overlap=True
+    )
+    assert result.ok
+    assert result.lag_s == pytest.approx(true_lag, abs=0.01)
+    assert result.peak > 0.99
+    short = estimate_lag_by_correlation(
+        camera_time[:30], camera[:30], body_time, body, search_s=0.4, strict_overlap=True
+    )
+    assert not short.ok
+    gap_time = np.concatenate((camera_time[:100], camera_time[150:]))
+    gap_result = estimate_lag_by_correlation(
+        gap_time,
+        waveform(gap_time - true_lag),
+        body_time,
+        body,
+        search_s=0.4,
+        step_s=0.005,
+        strict_overlap=True,
+    )
+    assert not gap_result.ok
+    flat_result = estimate_lag_by_correlation(
+        camera_time,
+        np.ones_like(camera_time),
+        body_time,
+        body,
+        search_s=0.4,
+        step_s=0.005,
+        strict_overlap=True,
+    )
+    assert not flat_result.ok
+
+
+def test_incomplete_calibration_recovers_usable_time_and_rotation(workdir: Path) -> None:
+    """异常结束但数据前缀完整时，内参、延时和旋转外参均可继续计算。"""
+    flight_dir = workdir / "recover-calibration"
+    _write_calibration_flight(flight_dir, count=90, pattern_size=ORIENTABLE_PATTERN)
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    for name in ("frames_index.jsonl", "telemetry.jsonl"):
+        with (flight_dir / name).open("ab") as handle:
+            handle.write(b'{"broken":"\xe4\xb8')
+    payload = calibrate(flight_dir, pattern_size=ORIENTABLE_PATTERN, square_size=SQUARE)
+    assert payload["meta"]["intrinsics"]["views"] > 0
+    assert payload["telemetry_lag"] == pytest.approx(0.15, abs=0.03)
+    assert rotation_angle_deg(np.asarray(payload["R_bc"]).T @ true_r_bc()) < 5.0
+    derived = payload["meta"]["telemetry_quality"]["derived_calibration"]
+    assert derived["status"] == "verified_window"
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        [10.0, 10.0, 11.0, 12.0, 13.0, 14.0],
+        [10.0, 11.0, 9.0, 12.0, 13.0, 14.0],
+        [10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+    ],
+)
+def test_ts_time_anomaly_preserves_intrinsics_only(
+    workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    times: list[float],
+) -> None:
+    """时间重合或倒流不能伪造间隔，也不能丢弃完整图像。"""
+    from airdrop_calibration.flight_log import TsFrameReader
+    from airdrop_calibration.models import IntrinsicsResult
+
+    flight = workdir / "anomalous-ts-time"
+    _write_calibration_flight(flight, count=6, pattern_size=ORIENTABLE_PATTERN)
+    (flight / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 10}}), encoding="utf-8"
+    )
+    (flight / "video").mkdir()
+    (flight / "video" / "segment-000001.complete").touch()
+    rows = [
+        json.loads(line)
+        for line in (flight / "frames_index.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    for index, (row, timestamp) in enumerate(zip(rows, times, strict=True)):
+        row.update(
+            storage="ts",
+            segment=1,
+            media_pts=index,
+            time_base_num=1,
+            time_base_den=30,
+            width=TRUE_SIZE[0],
+            height=TRUE_SIZE[1],
+            received_timestamp=timestamp,
+            capture_timestamp=timestamp - row["lag"],
+        )
+    (flight / "frames_index.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    stopped = {
+        "kind": "recorder_stopped",
+        "frames_written": 6,
+        "frame_write_errors": 0,
+        "frame_encode_errors": 0,
+        "telemetry_write_errors": 0,
+        "finalize_errors": 0,
+        "frames_skipped": 0,
+        "telemetry_dropped": 0,
+        "telemetry_pending": 0,
+    }
+    (flight / "events.jsonl").write_text(json.dumps(stopped) + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        TsFrameReader,
+        "read",
+        lambda self, row: np.zeros((TRUE_SIZE[1], TRUE_SIZE[0], 3), dtype=np.uint8),
+    )
+    monkeypatch.setattr(
+        calibrate_module,
+        "detect_corners",
+        lambda image, pattern: np.zeros((pattern[0] * pattern[1], 1, 2), dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        calibrate_module,
+        "run_intrinsics_from_corners",
+        lambda observations, **kwargs: IntrinsicsResult(
+            camera_matrix=np.eye(3),
+            dist_coeffs=np.zeros(5),
+            image_size=TRUE_SIZE,
+            rms=0.0,
+            views=len(observations),
+        ),
+    )
+    monkeypatch.setattr(
+        calibrate_module,
+        "SourceTimeline",
+        lambda *args, **kwargs: pytest.fail("时间异常不得构造时间线"),
+    )
+    monkeypatch.setattr(
+        calibrate_module,
+        "solve_board_pose",
+        lambda *args, **kwargs: pytest.fail("时间异常不得估计位姿"),
+    )
+
+    with caplog.at_level("WARNING", logger="calibrate"):
+        result = calibrate(flight, pattern_size=ORIENTABLE_PATTERN, square_size=SQUARE)
+
+    assert result["meta"]["intrinsics"]["views"] == 6
+    assert result["meta"]["frame_analysis"]["analyzed_frames"] == 6
+    assert result["telemetry_lag"] is None and result["R_bc"] is None
+    assert (
+        result["meta"]["translation_diagnostic"]["reason"]
+        == "frame_timestamp_not_strictly_increasing"
+    )
+    assert result["meta"]["telemetry_quality"]["capture"]["frame_hz"] is None
+    assert "帧接收时间未严格递增" in caplog.text
 
 
 def test_translation_diagnostic_keeps_rotation_and_lag_independent(
@@ -1495,34 +1748,439 @@ def test_translation_diagnostic_keeps_rotation_and_lag_independent(
     assert bad_arm["estimated"] is None
 
 
-@pytest.mark.parametrize("frame_encode_errors", [None, 1])
-def test_full_capture_requires_zero_frame_encode_errors(
-    workdir: Path, frame_encode_errors: int | None
+@pytest.mark.parametrize(
+    "field",
+    [
+        "frame_write_errors",
+        "frame_encode_errors",
+        "telemetry_write_errors",
+        "finalize_errors",
+        "frames_skipped",
+        "telemetry_dropped",
+        "telemetry_pending",
+    ],
+)
+@pytest.mark.parametrize("value", [1, True, None])
+def test_calibration_warns_and_keeps_decodable_frames_for_abnormal_stop_counts(
+    workdir: Path,
+    caplog: pytest.LogCaptureFixture,
+    field: str,
+    value: int | bool | None,
 ) -> None:
-    from airdrop_calibration.calibrate import _validate_full_update_capture
+    from airdrop_calibration.flight_log import iter_flight_frames_paired
 
-    flight_dir = workdir / "incomplete-capture"
-    flight_dir.mkdir()
-    (flight_dir / "config_snapshot.json").write_text(
-        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    flight_dir = workdir / "abnormal-but-readable"
+    frames_dir = flight_dir / "frames"
+    frames_dir.mkdir(parents=True)
+    index_rows = []
+    for index in range(2):
+        ok, encoded = cv2.imencode(".jpg", np.full((12, 16, 3), index, dtype=np.uint8))
+        assert ok
+        filename = f"{index + 1:06d}.jpg"
+        (frames_dir / filename).write_bytes(encoded.tobytes())
+        index_rows.append(
+            {
+                "filename": filename,
+                "capture_timestamp": float(index),
+                "received_timestamp": float(index),
+                "lag": 0.0,
+            }
+        )
+    (flight_dir / "frames_index.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in index_rows), encoding="utf-8"
     )
-    stopped = {
+    stopped: dict[str, int | bool | str | None] = {
         "kind": "recorder_stopped",
+        "frames_written": 2,
+        "events": 0,
         "telemetry_received": 0,
         "telemetry_enqueued": 0,
         "telemetry_written": 0,
+        "detections": 0,
+        "drops": 0,
+        "frame_write_errors": 0,
+        "frame_encode_errors": 0,
+        "telemetry_write_errors": 0,
+        "finalize_errors": 0,
+        "frames_skipped": 0,
+        "telemetry_dropped": 0,
+        "telemetry_pending": 0,
+    }
+    stopped[field] = value
+    (flight_dir / "events.jsonl").write_text(json.dumps(stopped) + "\n", encoding="utf-8")
+
+    with caplog.at_level("WARNING", logger="calibrate"):
+        frames = list(iter_flight_frames_paired(flight_dir))
+
+    assert len(frames) == 2
+    assert "recorder_stopped 完整性计数异常" in caplog.text
+
+
+def test_calibration_warns_when_events_file_missing_but_frames_are_readable(
+    workdir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from airdrop_calibration.flight_log import iter_flight_frames_paired
+
+    flight_dir = workdir / "missing-events"
+    frames_dir = flight_dir / "frames"
+    frames_dir.mkdir(parents=True)
+    ok, encoded = cv2.imencode(".jpg", np.zeros((12, 16, 3), dtype=np.uint8))
+    assert ok
+    (frames_dir / "000001.jpg").write_bytes(encoded.tobytes())
+    record = {
+        "filename": "000001.jpg",
+        "capture_timestamp": 0.0,
+        "received_timestamp": 0.0,
+        "lag": 0.0,
+    }
+    (flight_dir / "frames_index.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with caplog.at_level("WARNING", logger="calibrate"):
+        frames = list(iter_flight_frames_paired(flight_dir))
+
+    assert len(frames) == 1
+    assert "缺少收尾事件文件" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [b'{"kind":"interrupted', b'{"kind":"interrupted\xff'],
+    ids=["json", "utf8"],
+)
+def test_full_capture_accepts_incomplete_events_tail_as_verified_prefix(
+    workdir: Path, caplog: pytest.LogCaptureFixture, tail: bytes
+) -> None:
+    flight_dir = workdir / "truncated-events"
+    _write_calibration_flight(flight_dir, count=4)
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    (flight_dir / "events.jsonl").write_bytes(b'{"kind":"started"}\n' + tail)
+
+    telemetry = calibrate_module.load_flight_telemetry(flight_dir)
+    with caplog.at_level("WARNING", logger="calibrate"):
+        quality = calibrate_module._validate_full_update_capture(flight_dir, telemetry)
+
+    assert quality is not None
+    assert quality["complete"] is False
+    assert quality["frame_count"] == 4
+    assert "events.jsonl 末行未完整写入" in caplog.text
+
+
+def test_full_capture_missing_events_file_uses_verified_frame_prefix(
+    workdir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    flight_dir = workdir / "missing-events-full-capture"
+    _write_calibration_flight(flight_dir, count=4)
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+
+    telemetry = calibrate_module.load_flight_telemetry(flight_dir)
+    with caplog.at_level("WARNING", logger="calibrate"):
+        quality = calibrate_module._validate_full_update_capture(flight_dir, telemetry)
+
+    assert quality is not None
+    assert quality["complete"] is False
+    assert quality["frame_count"] == 4
+    assert "缺少 events.jsonl" in caplog.text
+
+
+@pytest.mark.parametrize("time_offset", [0.0, -1.0])
+def test_corrupt_tail_time_does_not_invalidate_verified_prefix(
+    workdir: Path, time_offset: float
+) -> None:
+    """被排除的损坏尾帧不能影响前面完整图像的时间质量。"""
+    flight_dir = workdir / "corrupt-tail-time"
+    _write_calibration_flight(flight_dir, count=4)
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    index_path = flight_dir / "frames_index.jsonl"
+    rows = [json.loads(line) for line in index_path.read_text(encoding="utf-8").splitlines()]
+    rows[-1]["received_timestamp"] = rows[-2]["received_timestamp"] + time_offset
+    (flight_dir / "frames" / rows[-1]["filename"]).write_bytes(b"corrupt")
+    index_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    telemetry = calibrate_module.load_flight_telemetry(flight_dir)
+
+    quality = calibrate_module._validate_full_update_capture(flight_dir, telemetry)
+
+    assert quality is not None
+    assert quality["frame_count"] == 3
+    assert quality["frame_time_valid"] is True
+
+
+@pytest.mark.parametrize("kind", ["unterminated", "unfinished_ts"])
+def test_nonfinite_time_in_unfinished_tail_keeps_verified_prefix(
+    workdir: Path, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    """仅可识别的异常尾部时间损坏会被排除，随后出现有效帧仍失败。"""
+    flight_dir = workdir / "nonfinite-tail"
+    _write_calibration_flight(flight_dir, count=4)
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    index_path = flight_dir / "frames_index.jsonl"
+    rows = [json.loads(line) for line in index_path.read_text(encoding="utf-8").splitlines()]
+    rows[-1]["received_timestamp"] = float("nan")
+    if kind == "unfinished_ts":
+        rows[-1].update({"storage": "ts", "segment": 1})
+    lines = [json.dumps(row) + "\n" for row in rows]
+    if kind == "unterminated":
+        lines[-1] = lines[-1].rstrip("\n")
+    index_path.write_text("".join(lines), encoding="utf-8")
+    telemetry = calibrate_module.load_flight_telemetry(flight_dir)
+    with caplog.at_level("WARNING", logger="calibrate"):
+        quality = calibrate_module._validate_full_update_capture(flight_dir, telemetry)
+    assert quality is not None
+    assert quality["frame_count"] == 3
+    assert quality["frame_time_valid"] is True
+    assert "标定尾帧时间非有限" in caplog.text
+
+    if kind == "unfinished_ts":
+        rows[-1], rows[-2] = rows[-2], rows[-1]
+        index_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        with pytest.raises(ValueError, match="损坏帧之后仍有可解码帧"):
+            calibrate_module._validate_full_update_capture(flight_dir, telemetry)
+
+
+def test_nonfinite_time_in_ordinary_index_row_fails(workdir: Path) -> None:
+    """异常收尾不意味着普通完整行可静默跳过。"""
+    flight_dir = workdir / "nonfinite-middle"
+    _write_calibration_flight(flight_dir, count=4)
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    index_path = flight_dir / "frames_index.jsonl"
+    rows = [json.loads(line) for line in index_path.read_text(encoding="utf-8").splitlines()]
+    rows[1]["received_timestamp"] = float("inf")
+    index_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    telemetry = calibrate_module.load_flight_telemetry(flight_dir)
+    with pytest.raises(ValueError, match="标定帧接收时间戳必须有限"):
+        calibrate_module._validate_full_update_capture(flight_dir, telemetry)
+
+
+@pytest.mark.parametrize("kind", ["truncated_events_utf8", "unfinished_ts_nonfinite"])
+def test_calibrate_entry_uses_verified_prefix(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """真实入口使用核验的索引前缀，并允许异常 events 的 UTF-8 尾行。"""
+    from airdrop_calibration.flight_log import _has_clean_ts_recording
+    from airdrop_calibration.models import IntrinsicsResult
+
+    flight_dir = workdir / "entry-prefix"
+    _write_calibration_flight(flight_dir, count=4, pattern_size=ORIENTABLE_PATTERN)
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    if kind == "truncated_events_utf8":
+        (flight_dir / "events.jsonl").write_bytes(b'{"kind":"started"}\n{"kind":"\xe4\xb8')
+        expected_frames = 4
+    else:
+        telemetry_count = len(calibrate_module.load_flight_telemetry(flight_dir))
+        stopped = {
+            "kind": "recorder_stopped",
+            "events": 0,
+            "frames_written": 4,
+            "frames_skipped": 0,
+            "frame_write_errors": 0,
+            "frame_encode_errors": 0,
+            "telemetry_received": telemetry_count,
+            "telemetry_enqueued": telemetry_count,
+            "telemetry_written": telemetry_count,
+            "telemetry_dropped": 0,
+            "telemetry_write_errors": 0,
+            "telemetry_pending": 0,
+            "finalize_errors": 0,
+        }
+        (flight_dir / "events.jsonl").write_text(json.dumps(stopped) + "\n", encoding="utf-8")
+        index_path = flight_dir / "frames_index.jsonl"
+        rows = [json.loads(line) for line in index_path.read_text(encoding="utf-8").splitlines()]
+        rows[-1].update({"storage": "ts", "segment": 1, "received_timestamp": float("nan")})
+        index_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        with pytest.raises(ValueError, match="received_timestamp 必须是有限数值"):
+            _has_clean_ts_recording(flight_dir)
+        expected_frames = 3
+
+    def fake_intrinsics(observations, **kwargs):
+        del kwargs
+        return IntrinsicsResult(
+            camera_matrix=np.eye(3),
+            dist_coeffs=np.zeros(5),
+            image_size=TRUE_SIZE,
+            rms=0.0,
+            views=len(observations),
+        )
+
+    monkeypatch.setattr(
+        calibrate_module,
+        "detect_corners",
+        lambda image, pattern: np.zeros((pattern[0] * pattern[1], 1, 2), dtype=np.float32),
+    )
+    monkeypatch.setattr(calibrate_module, "run_intrinsics_from_corners", fake_intrinsics)
+    monkeypatch.setattr(calibrate_module, "solve_board_pose", lambda *args, **kwargs: None)
+    payload = calibrate(flight_dir, pattern_size=ORIENTABLE_PATTERN, square_size=SQUARE)
+    assert payload["meta"]["frame_analysis"]["analyzed_frames"] == expected_frames
+    assert payload["meta"]["intrinsics"]["views"] == expected_frames
+
+
+def test_limit_after_skipped_jpeg_rechecks_later_ts_segment(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """图片缺失导致读取超出索引前缀时，仍核查实际访问的 TS 段。"""
+    from airdrop_calibration.flight_log import iter_flight_frames_paired
+
+    flight_dir = workdir / "limit-skips-jpeg"
+    _write_calibration_flight(flight_dir, count=4)
+    index_path = flight_dir / "frames_index.jsonl"
+    rows = [json.loads(line) for line in index_path.read_text(encoding="utf-8").splitlines()]
+    (flight_dir / "frames" / rows[0]["filename"]).unlink()
+    rows[-1].update(
+        {
+            "storage": "ts",
+            "segment": 1,
+            "media_pts": 1,
+            "time_base_num": 1,
+            "time_base_den": 30,
+            "width": 640,
+            "height": 480,
+        }
+    )
+    index_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    (flight_dir / "events.jsonl").write_text(
+        json.dumps(
+            {
+                "kind": "recorder_stopped",
+                "frame_write_errors": 0,
+                "frame_encode_errors": 0,
+                "telemetry_write_errors": 0,
+                "finalize_errors": 0,
+                "frames_skipped": 0,
+                "telemetry_dropped": 0,
+                "telemetry_pending": 0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def fail_read(*args, **kwargs):
+        raise ValueError("未完成 TS 尾帧")
+
+    monkeypatch.setattr(calibrate_module.TsFrameReader, "read", fail_read)
+    with caplog.at_level("WARNING", logger="calibrate"):
+        frames = list(iter_flight_frames_paired(flight_dir, limit=3))
+    assert len(frames) == 2
+    assert "TS 分段缺少正常收尾标记" in caplog.text
+
+
+def test_full_capture_middle_events_corruption_still_fails(workdir: Path) -> None:
+    flight_dir = workdir / "corrupt-middle-events"
+    _write_calibration_flight(flight_dir, count=4)
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    (flight_dir / "events.jsonl").write_bytes(b'{"kind":"started"}\n\xff\n')
+
+    telemetry = calibrate_module.load_flight_telemetry(flight_dir)
+    with pytest.raises(ValueError, match="events.jsonl 第 2 行损坏"):
+        calibrate_module._validate_full_update_capture(flight_dir, telemetry)
+
+
+def test_full_capture_missing_ts_marker_does_not_skip_telemetry_error_check(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    flight_dir = workdir / "missing-ts-marker"
+    _write_calibration_flight(flight_dir, count=4)
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    rows = [
+        json.loads(line)
+        for line in (flight_dir / "frames_index.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    for row in rows:
+        row.update({"storage": "ts", "segment": 1})
+    (flight_dir / "frames_index.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    stopped = {
+        "kind": "recorder_stopped",
+        "events": 0,
+        "frames_written": 4,
+        "frames_skipped": 0,
+        "telemetry_received": len(calibrate_module.load_flight_telemetry(flight_dir)),
+        "telemetry_enqueued": len(calibrate_module.load_flight_telemetry(flight_dir)),
+        "telemetry_written": len(calibrate_module.load_flight_telemetry(flight_dir)),
+        "telemetry_dropped": 0,
+        "telemetry_write_errors": 1,
+        "telemetry_pending": 0,
+        "frame_encode_errors": 0,
+        "finalize_errors": 0,
+    }
+    (flight_dir / "events.jsonl").write_text(json.dumps(stopped) + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        calibrate_module.TsFrameReader,
+        "read",
+        lambda _self, _record: np.zeros((480, 640, 3), dtype=np.uint8),
+    )
+    telemetry = calibrate_module.load_flight_telemetry(flight_dir)
+
+    with (
+        caplog.at_level("WARNING", logger="calibrate"),
+        pytest.raises(ValueError, match="全量遥测队列不完整"),
+    ):
+        calibrate_module._validate_full_update_capture(flight_dir, telemetry)
+
+    assert "TS 分段缺少正常收尾标记" not in caplog.text
+
+
+def test_full_capture_missing_ts_marker_uses_decodable_video_prefix(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    flight_dir = workdir / "missing-ts-marker-prefix"
+    _write_calibration_flight(flight_dir, count=4)
+    (flight_dir / "config_snapshot.json").write_text(
+        json.dumps({"record": {"telemetry_hz": 0}}), encoding="utf-8"
+    )
+    rows = [
+        json.loads(line)
+        for line in (flight_dir / "frames_index.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    for row in rows:
+        row.update({"storage": "ts", "segment": 1})
+    (flight_dir / "frames_index.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    telemetry = calibrate_module.load_flight_telemetry(flight_dir)
+    stopped = {
+        "kind": "recorder_stopped",
+        "events": 0,
+        "frames_written": 4,
+        "frames_skipped": 0,
+        "telemetry_received": len(telemetry),
+        "telemetry_enqueued": len(telemetry),
+        "telemetry_written": len(telemetry),
         "telemetry_dropped": 0,
         "telemetry_write_errors": 0,
         "telemetry_pending": 0,
+        "frame_encode_errors": 0,
         "finalize_errors": 0,
-        "frames_skipped": 0,
-        "events": 0,
     }
-    if frame_encode_errors is not None:
-        stopped["frame_encode_errors"] = frame_encode_errors
     (flight_dir / "events.jsonl").write_text(json.dumps(stopped) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="遥测队列不完整"):
-        _validate_full_update_capture(flight_dir, [])
+    monkeypatch.setattr(
+        calibrate_module.TsFrameReader,
+        "read",
+        lambda _self, _record: np.zeros((480, 640, 3), dtype=np.uint8),
+    )
+
+    with caplog.at_level("WARNING", logger="calibrate"):
+        quality = calibrate_module._validate_full_update_capture(flight_dir, telemetry)
+
+    assert quality is not None
+    assert quality["complete"] is False
+    assert quality["frame_count"] == 4
+    assert "TS 分段缺少正常收尾标记" in caplog.text
 
 
 def test_report_does_not_claim_extrinsics_when_hand_eye_failed() -> None:
