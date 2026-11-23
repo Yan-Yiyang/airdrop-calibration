@@ -8,7 +8,7 @@ OpenCV 5.0 的全部易错点与判据。修改标定逻辑、改 `georef` 外�
 - **`airdrop_calibration/calibrate.py` = 三步标定流水线**（内参 → 画面/遥测时间差 →
   手眼外参）。代码与合成数据的回归契约见 `tests/test_calibrate.py`；它覆盖整个
   `calibrate()` 输出，包括 `t_bc` 使用尺量值以及独立的 `meta.translation_diagnostic`。
-  合成回归之外，同一份 96 帧完整输入还与 eager 参考结果逐项比较了内参、畸变、旋转、延迟和平移；这一离线对照不替代实机采集验证。
+  合成回归之外，离线测试同时比对流式实现与全量参考实现的内参、畸变、旋转、延迟与平移结果；离线对照不替代实机采集验证。
   - **完整采集与内存**：默认逐帧扫描完整索引，首遍只缓存亚像素角点、时间戳、尺寸与像素摘要；内参使用所有有效视图联合求解，第二遍只重读有效视图做相位和 PnP。完整性检查、首遍和第二遍均不保留图像集合。两遍间解码像素发生变化会明确失败。`--max-frames N` 仅用于截取索引前缀调试。
   - **OpenCV API先检查实际安装包**：绑定缺失、输入类型不符和模块变更是不同问题。使用前检查`hasattr(cv2, "calibrateHandEye")`并执行最小几何调用，不能根据问题关闭或版本号推断当前wheel已可用。
     某些OpenCV 5.0 Python构建缺失手眼绑定，历史原因见官方[issue #29565](https://github.com/opencv/opencv/issues/29565)。本工具保留自研`solve_hand_eye`及同一`A X = X B`约定；替换后端需要独立数值回归，不能靠安装contrib包代替API验证。
@@ -30,20 +30,18 @@ OpenCV 5.0 的全部易错点与判据。修改标定逻辑、改 `georef` 外�
     - `_base_look_down_pose` 的图像 `v` 轴必须与板子 `+y` **同向**：反过来合成图成了镜像，
       角点标签整体反序。另外 `look_at_board` 的扰动必须
       **旋转矩阵右乘**，不能加在旋转向量上（`|rvec|` 接近 π 时"向量相加"会剧烈跳变）。
-  - **`calibrateCamera` 只收 float32——这不是 5.0 的变化**：objectPoints/imagePoints
-    任一为 float64 都抛 `objectPoints should contain vector of vectors of points of type
-    Point3f`；查 4.x 源码（PR #13803 的 diff，`modules/calib3d/src/calibration.cpp`）里
-    写的是同样的 `checkVector(3, CV_32F)`，所以 4.x 也收不了 float64。
-    真正的问题出在**我们自己**的代码：`detect_corners` 的 SB 路径返回 float64，
-    `run_intrinsics` 必须显式转 float32，否则内参这步直接失败
-    （`solvePnP` 则 float32/float64 都收；`moments` 同属此类既有约定，只收 int32/int64/float32）。
+  - **`calibrateCamera` 仅接受 float32 输入**：objectPoints 或 imagePoints 为 float64 时会抛出
+    `objectPoints should contain vector of vectors of points of type Point3f`（OpenCV 4.x 与 5.0 均执行
+    `checkVector(3, CV_32F)` 校验）。由于 `detect_corners` 的 SB 路径返回 float64，
+    `run_intrinsics` 须显式转换为 float32 后再调用内参标定
+    （`solvePnP` 同时接受 float32/float64；`moments` 仅接受 int32/int64/float32）。
   - **地面标定的平移对表与主旋转/延迟隔离**：主手眼只用四元数旋转，位置异常不会改变 `R_bc` 或 `telemetry_lag`。默认开启的可选平移诊断固定主流程求得的旋转，并按 `(R_a − I)t_x = R_bc t_b − t_a` 堆叠最小二乘；估计值、尺量值、逐轴差、距离差、残差和配对数供人工判断。顶层 `t_bc` 始终写入尺量值；缺少位置或方程秩不足时报告跳过原因。位置诊断不应用可信度判据。CLI 可用 `--no-estimate-translation` 关闭。
   - **配对不能按索引**：遥测 10 Hz、画面 30 Hz，"第 i 条遥测配第 i 帧"是错的。
     用 `align_body_poses` 按帧时刻重采样；地面流程只对四元数做 slerp，平移诊断才内插位置。
     `lag_s` 的符号：`estimate_lag_by_correlation` 的 `lag > 0` 表示"画面滞后"，
     即该帧内容对应的真实时刻比帧的时刻 **早** `lag` 秒 ⇒ 查遥测用 `时刻 − lag_s`
     （`test_align_body_poses_applies_lag_with_the_right_sign`
-    把它钉住了：`lag·ω` 是固定偏差，符号错了外参就带恒定姿态偏）。
+    验证了该符号约定：`lag·ω` 为恒定偏差，符号错误会导致外参产生系统性姿态偏置）。
   - **时间差必须用"收到帧的时刻"（`received_timestamp`）测，不能用 `capture_timestamp`**：
     索引里两条时间戳都在，`capture_timestamp = received_timestamp − 录制时的 telemetry_lag`
     是录制时**按配置假设**出来的拍摄时刻。拿它去互相关，测出来的是"该假设的残差"——
@@ -58,15 +56,14 @@ OpenCV 5.0 的全部易错点与判据。修改标定逻辑、改 `georef` 外�
     `test_flight_index_time_bases_and_missing_received`。
   - **激励要求**：至少要 2 个**不平行**的旋转轴（OpenCV 文档同款要求），
     退化检查阈值 `MIN_AXIS_SPREAD_DEG = 15°`；所有运动对绕同一根轴时解不唯一，
-    `run_extrinsics` 会显式报错而不是给个解。采不到旋转就重采，别调阈值。
+    `run_extrinsics` 会显式报错而不是输出病态解。旋转激励不足时应重新采集，不应放宽门限阈值。
   - `pattern_phase_ok` 发现"整体错格"这类**重投影误差不敏感**的几何错误；符号对比度
     与有效内部格数量都参与方向候选筛选，反相候选不会仅凭绝对对比度通过。
   - **仍未做**：真实素材上的复测（目前只有合成链路验证）；`lag_s` 的实测值需要真实标定采集。
   - **棋盘格渲染**：必须"深底 + 亮格"标准极性，且**模板四周不留边距**——留边距会让
     背景与边格同色、棋盘边界不可辨，`findChessboardCorners` 直接检不出
     （而 `checkChessboard` 仍返回 True，很容易误判成"几何没问题"）。
-  - **`cv2.Rodrigues` 的约定遇到过两次问题**：它收的是世界→相机（相机轴作**行**）；
-    与其手推旋转矩阵，不如"构造已知投影 + `solvePnP` 反解"更可靠。
+  - **`cv2.Rodrigues` 方向约定**：其输入为世界到相机的旋转（相机坐标轴按行排列）；构建合成校验数据时应通过已知投影与 `solvePnP` 反解核对，避免手工推导引入转置或符号偏差。
 
 ## 源时标参照
 
