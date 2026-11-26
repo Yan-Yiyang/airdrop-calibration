@@ -90,12 +90,14 @@ def build_calibration_report(
             "extrinsics": (
                 {
                     "mode": "rotation_only",
+                    "backend": "opencv",
+                    "method": extrinsics.method,
                     "pairs": extrinsics.pairs,
                     "residual_rotation_deg": extrinsics.residual_rotation_deg,
                     "axis_spread_deg": extrinsics.axis_spread_deg,
                     "t_bc_source": "measured",
                     "methods": extrinsics.methods,
-                    "note": "R_bc 由姿态旋转估计，t_bc 使用尺量值",
+                    "note": "R_bc 由 OpenCV calibrateHandEye 仅凭姿态旋转估计，t_bc 使用尺量值",
                 }
                 if extrinsics is not None
                 else None

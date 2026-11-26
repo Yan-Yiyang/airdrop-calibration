@@ -195,6 +195,7 @@ class ExtrinsicsResult:
     residual_rotation_deg: float
     axis_spread_deg: float = 0.0
     methods: dict[str, float] = field(default_factory=dict)
+    method: str = "park"
 
     @property
     def ok(self) -> bool:

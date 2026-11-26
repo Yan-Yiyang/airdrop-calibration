@@ -1,7 +1,7 @@
-# 标定与 OpenCV 5.0 易错点（`airdrop_calibration/calibrate.py`）
+# 标定与 OpenCV 易错点（`airdrop_calibration/calibrate.py`）
 
 本文档说明：三步标定流水线（内参 → 画面/遥测时间差 → 手眼外参）的接口与数学条件，以及围绕
-OpenCV 5.0 的全部易错点与判据。修改标定逻辑、改 `georef` 外参、或怀疑"某个 cv2 函数没了"时请先阅读本文档。
+OpenCV 5.x 的全部易错点与判据。修改标定逻辑、改 `georef` 外参、或核对 OpenCV API 约束时请先阅读本文档。
 
 ---
 
@@ -10,15 +10,16 @@ OpenCV 5.0 的全部易错点与判据。修改标定逻辑、改 `georef` 外�
   `calibrate()` 输出，包括 `t_bc` 使用尺量值以及独立的 `meta.translation_diagnostic`。
   合成回归之外，离线测试同时比对流式实现与全量参考实现的内参、畸变、旋转、延迟与平移结果；离线对照不替代实机采集验证。
   - **完整采集与内存**：默认逐帧扫描完整索引，首遍只缓存亚像素角点、时间戳、尺寸与像素摘要；内参使用所有有效视图联合求解，第二遍只重读有效视图做相位和 PnP。完整性检查、首遍和第二遍均不保留图像集合。两遍间解码像素发生变化会明确失败。`--max-frames N` 仅用于截取索引前缀调试。
-  - **OpenCV API先检查实际安装包**：绑定缺失、输入类型不符和模块变更是不同问题。使用前检查`hasattr(cv2, "calibrateHandEye")`并执行最小几何调用，不能根据问题关闭或版本号推断当前wheel已可用。
-    某些OpenCV 5.0 Python构建缺失手眼绑定，历史原因见官方[issue #29565](https://github.com/opencv/opencv/issues/29565)。本工具保留自研`solve_hand_eye`及同一`A X = X B`约定；替换后端需要独立数值回归，不能靠安装contrib包代替API验证。
-  - **手眼的方程与来源（唯一正确写法）**：棋盘格固定在 `C = T_world_board`，
-    `G = T_world_body`（**遥测**）、`P = T_cam_board`（**PnP**）、`X = T_body_cam` 待求。
-    由 `G·X·P = C` 得 `A_ij = G_j⁻¹G_i`、`B_ij = P_jP_i⁻¹`，方程 **`A X = X B`**
-    （与 `cv::calibrateHandEye` 同一约定）。**`A` 必须来自独立的遥测位姿**。
-  - **零空间符号**：`vec(R)` 与 `vec(−R)` 表示同一旋转，但 `det(−R) = −1`。
-    正交化前必须按行列式统一符号，否则可能得到差 180° 的旋转；对应处理由
-    `solve_hand_eye` 的回归用例覆盖。
+  - **OpenCV 手眼绑定与最低版本要求**：OpenCV 5.0 早期 Python 构建缺失 `cv2.calibrateHandEye`（见官方 [issue #29565](https://github.com/opencv/opencv/issues/29565)），自 `opencv-python>=5.1.0.95` 起已恢复绑定。本工具主旋转外参与平移对表诊断均直接调用 `cv2.calibrateHandEye`，不保留旧自研求解器或静默回退；缺少绑定时显式抛出 `RuntimeError`。
+  - **手眼的方程、输入约定与算法选择**：棋盘格固定在 `C = T_world_board`，
+    `G = T_world_body`（**遥测**，`R_gripper2base` / `t_gripper2base`）、
+    `P = T_cam_board`（**PnP**，`R_target2cam` / `t_target2cam`）、
+    `X = T_body_cam = [R_bc | t_bc]`（输出 `R_cam2gripper` / `t_cam2gripper`）。
+    由 `G·X·P = C` 得 `A_ij = G_j⁻¹G_i`、`B_ij = P_jP_i⁻¹`，方程 **`A X = X B`**。
+    **`G` 必须来自独立的遥测位姿**。
+    - 主旋转外参（`run_extrinsics`）仅使用姿态旋转、传入零平移，并限制使用旋转/平移可分离方法（`CALIB_HAND_EYE_PARK`、`CALIB_HAND_EYE_HORAUD`、`CALIB_HAND_EYE_TSAI`），默认采用 **`CALIB_HAND_EYE_PARK`**（李代数可分离解法，噪声稳定性优于 `TSAI` 且不受耦合方法在零平移或大位置噪声下污染旋转的影响），同时在 `meta.extrinsics.methods` 中记录各可分离方法的旋转残差对比。`ANDREFF` 与 `DANIILIDIS` 耦合旋转和平移，不得用于仅旋转模式。
+    - `cv2.calibrateHandEye` 在内部枚举全部无序位姿对（复杂度 O(M²)），因此长序列先按累积转角均匀抽样位姿使配对总数不超过 `MAX_MOTION_PAIRS`（默认 2000，对应最多 63 个位姿），在静止段较长时仍优先覆盖有效旋转。
+    - OpenCV 本身不会在单轴退化或小激励时统一报错，因此调用前保留最小相对旋转角（`MIN_PAIR_ROTATION_DEG`）、多轴张角（`MIN_AXIS_SPREAD_DEG = 15°`）与平移矩阵满秩检查，并对输出旋转矩阵校验有限性、正交性与右手性（`det ≈ +1`）。
   - **PnP 侧三个易错点（都会给出"重投影残差很小但位姿差 180°"的结果）**：
     - `render_board` 的 `to_board` 必须减一个 `tile`：棋盘格第一个**内角点**在模板像素
       `(tile, tile)` 处，不是 `(0,0)`。少了这个偏移，渲染出的棋盘格整体错**一整格**，
@@ -35,7 +36,7 @@ OpenCV 5.0 的全部易错点与判据。修改标定逻辑、改 `georef` 外�
     `checkVector(3, CV_32F)` 校验）。由于 `detect_corners` 的 SB 路径返回 float64，
     `run_intrinsics` 须显式转换为 float32 后再调用内参标定
     （`solvePnP` 同时接受 float32/float64；`moments` 仅接受 int32/int64/float32）。
-  - **地面标定的平移对表与主旋转/延迟隔离**：主手眼只用四元数旋转，位置异常不会改变 `R_bc` 或 `telemetry_lag`。默认开启的可选平移诊断固定主流程求得的旋转，并按 `(R_a − I)t_x = R_bc t_b − t_a` 堆叠最小二乘；估计值、尺量值、逐轴差、距离差、残差和配对数供人工判断。顶层 `t_bc` 始终写入尺量值；缺少位置或方程秩不足时报告跳过原因。位置诊断不应用可信度判据。CLI 可用 `--no-estimate-translation` 关闭。
+  - **地面标定的平移对表与主旋转/延迟隔离**：主手眼只用四元数旋转，位置异常不会改变 `R_bc` 或 `telemetry_lag`。默认开启的可选平移诊断在可用位置子集上直接调用 `cv2.calibrateHandEye`（默认 `CALIB_HAND_EYE_PARK`）独立求解 SE(3) 手眼外参，并在调用前校验 `(R_a − I)` 矩阵满秩以拒绝单轴等平移不可观测几何；估计值、尺量值、逐轴差、距离差、残差和配对数供人工判断。顶层 `R_bc` 保持主流程结果、`t_bc` 始终写入尺量值；缺少位置或方程秩不足时报告跳过原因。位置诊断不应用可信度判据。CLI 可用 `--no-estimate-translation` 关闭。
   - **配对不能按索引**：遥测 10 Hz、画面 30 Hz，"第 i 条遥测配第 i 帧"是错的。
     用 `align_body_poses` 按帧时刻重采样；地面流程只对四元数做 slerp，平移诊断才内插位置。
     `lag_s` 的符号：`estimate_lag_by_correlation` 的 `lag > 0` 表示"画面滞后"，

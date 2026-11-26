@@ -805,9 +805,64 @@ def measure_frame_telemetry_lag(
     )
 
 
-def _skew(vector: np.ndarray) -> np.ndarray:
-    x, y, z = float(vector[0]), float(vector[1]), float(vector[2])
-    return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+_ROTATION_HAND_EYE_METHOD_NAMES: tuple[str, ...] = ("park", "horaud", "tsai")
+_SE3_HAND_EYE_METHOD_NAMES: tuple[str, ...] = (
+    *_ROTATION_HAND_EYE_METHOD_NAMES,
+    "andreff",
+    "daniilidis",
+)
+
+
+def _hand_eye_method_flag(name: str, *, allow_coupled: bool) -> int:
+    """将方法名映射为 OpenCV ``CALIB_HAND_EYE_*`` 枚举值。"""
+    import cv2
+
+    allowed = _SE3_HAND_EYE_METHOD_NAMES if allow_coupled else _ROTATION_HAND_EYE_METHOD_NAMES
+    if name not in allowed:
+        raise ValueError(f"不支持的手眼标定方法: {name!r}（可选 {', '.join(allowed)}）")
+    mapping = {
+        "park": int(cv2.CALIB_HAND_EYE_PARK),
+        "horaud": int(cv2.CALIB_HAND_EYE_HORAUD),
+        "tsai": int(cv2.CALIB_HAND_EYE_TSAI),
+        "andreff": int(cv2.CALIB_HAND_EYE_ANDREFF),
+        "daniilidis": int(cv2.CALIB_HAND_EYE_DANIILIDIS),
+    }
+    return mapping[name]
+
+
+def _ensure_opencv_hand_eye() -> None:
+    """校验当前 OpenCV 绑定是否导出 ``cv2.calibrateHandEye``。"""
+    import cv2
+
+    if not hasattr(cv2, "calibrateHandEye"):
+        version = getattr(cv2, "__version__", "unknown")
+        raise RuntimeError(
+            f"当前 OpenCV（{version}）缺少 cv2.calibrateHandEye，请升级至 opencv-python>=5.1.0.95"
+        )
+
+
+def _is_valid_rotation(matrix: np.ndarray) -> bool:
+    """校验 3×3 有限正交右手旋转矩阵。"""
+    if matrix.shape != (3, 3) or not np.isfinite(matrix).all():
+        return False
+    orthogonality = float(np.max(np.abs(matrix.T @ matrix - np.eye(3))))
+    determinant = float(np.linalg.det(matrix))
+    return orthogonality < 1e-3 and abs(determinant - 1.0) < 1e-3
+
+
+def _mean_rotation_residual_deg(
+    a_rotations: Sequence[np.ndarray],
+    b_rotations: Sequence[np.ndarray],
+    rotation: np.ndarray,
+) -> float:
+    """计算相对运动对 ``A_ij R_x = R_x B_ij`` 的平均旋转残差（度）。"""
+    if not a_rotations:
+        return float("nan")
+    a_stack = np.asarray(a_rotations, dtype=np.float64)
+    b_stack = np.asarray(b_rotations, dtype=np.float64)
+    traces = np.einsum("nij,nij->n", a_stack @ rotation, rotation @ b_stack)
+    cos_theta = np.clip((traces - 1.0) / 2.0, -1.0, 1.0)
+    return float(np.mean(np.degrees(np.arccos(cos_theta))))
 
 
 def rotation_log(matrix: np.ndarray) -> np.ndarray:
@@ -837,106 +892,6 @@ def rotation_log(matrix: np.ndarray) -> np.ndarray:
     return axis * theta
 
 
-def solve_hand_eye(
-    a_list: Sequence[np.ndarray],
-    b_list: Sequence[np.ndarray],
-    *,
-    use_translation: bool = True,
-) -> tuple[np.ndarray, np.ndarray | None, float, float]:
-    """求解 ``A X = X B``（与 ``cv::calibrateHandEye`` 同一约定）。
-
-    A、B 的来源是唯一正确的配对，别换
-    ----------------------------------
-    * ``A``：机体在**世界系**里的相对运动，来自**遥测位姿** ``G = T_world_body``::
-
-          A_ij = G_j⁻¹ · G_i
-
-    * ``B``：棋盘格在**相机系**里的相对运动，来自 **PnP** ``P = T_cam_board``::
-
-          B_ij = P_j · P_i⁻¹
-
-    待求 ``X = T_body_cam = [R_bc | t_bc]``，与 :mod:`airdrop.georef` 的
-    ``R_bc``（相机系→机体系）、``t_bc``（光心在机体系）**同一语义**。
-
-    推导：棋盘格固定在世界里（``C = T_world_board`` 为常量），于是
-    ``P_i = X⁻¹ G_i⁻¹ C``；代入两帧得 ``B_ij = X⁻¹ A_ij X``，即 ``A X = X B``。
-
-    ⚠ 退化陷阱（症状是"稳定解出单位矩阵"）
-    ------------------------------------------------------
-    若把"机体位姿"写成**由棋盘格位姿左乘一个常量**导出的量（``T_body = X · P``，
-    哪怕左乘的就是真值），相对运动里那个常量会被整体消掉::
-
-        A = (X P_i)⁻¹ (X P_j) = P_i⁻¹ P_j ≡ B
-
-    于是 ``R_a ≡ R_b``，方程退化成"求与所有 ``R_a`` 可交换的矩阵"，唯一解是单位矩阵，
-    **真值根本不在解空间里**。这跟"板子有没有转"无关——板子固定、飞机在动时棋盘格
-    相对机体的姿态当然逐帧在变；根因是**拿未知量当已知量用**。
-    正确做法只有一条：``A`` 必须来自**独立的遥测位姿**。
-    回归用例 ``test_hand_eye_degenerate_when_body_derived_from_camera`` 把它钉死。
-
-    旋转（Horaud 向量化）
-    --------------------
-    ``R_a R_x = R_x R_b``。按**列优先** vec 的两个恒等式
-    ``vec(R_a X) = (I ⊗ R_a) vec(X)``、``vec(X R_b) = (R_bᵀ ⊗ I) vec(X)`` 得::
-
-        [ (I ⊗ R_a) − (R_bᵀ ⊗ I) ] · vec(R_x) = 0
-
-    堆叠全部运动对后取最小奇异值对应的**右奇异向量**（``vt[-1]``：``np.linalg.svd``
-    返回的 ``vt`` 每一**行**才是右奇异向量），再正交化。
-
-    ⚠ **必须按 F 序拆回 3×3**：``reshape(3, 3)`` 默认是 C 序，会给出另一个"看起来也像
-    合法旋转矩阵"的错解，肉眼分辨不出来。
-
-    平移
-    ----
-    ``R_a t_x + t_a = R_x t_b + t_x`` ⇒ ``(R_a − I) t_x = R_x t_b − t_a``。
-    位置平移由独立的 :func:`estimate_translation_fixed_rotation` 在固定已求旋转后估计，
-    其结果与尺量值一并输出供人工判断。
-
-    平移方程按所有运动对堆叠为 ``(3n×3)`` 最小二乘。
-
-    返回 ``(R_x, t_x | None, 相对奇异值, 旋转轴张角(度))``。
-    相对奇异值 ``s[-1]/s[0]`` 越接近 0 说明运动激励越充分（绝对值随量纲变化，只有相对量可比）。
-    """
-    if len(a_list) != len(b_list) or len(a_list) < 2:
-        raise ValueError(f"运动对数量不足: {len(a_list)}")
-    rows = []
-    axes: list[np.ndarray] = []
-    for a_matrix, b_matrix in zip(a_list, b_list, strict=True):
-        rotation_a = a_matrix[:3, :3]
-        rotation_b = b_matrix[:3, :3]
-        rows.append(np.kron(np.eye(3), rotation_a) - np.kron(rotation_b.T, np.eye(3)))
-        axes.append(_rotation_axis(rotation_a))
-    stacked = np.vstack(rows)
-    _, singular, vt = np.linalg.svd(stacked)
-    relative = float(singular[-1] / singular[0]) if singular[0] > 0 else float("inf")
-    candidate = vt[-1].reshape(3, 3, order="F")
-    # ⚠ 零空间向量只定到"差一个符号"，而 ``vec(R)`` 与 ``vec(−R)`` 表示**同一个旋转**。
-    # 但 ``−R`` 的行列式是 −1、不是旋转矩阵：若直接把它喂给"翻转最小奇异值"式的正交化，
-    # 会得到 ``R·diag(−1,−1,1)``——**恰好是绕 z 的 180° 旋转**。症状极其阴险：
-    # 零空间确实是一维、真值确实在里面，解出来却精确偏 180°，而且**时对时错**
-    # （取决于 SVD 给出的符号）。正确做法是先按行列式**整体取反**，再做正交化。
-    if float(np.linalg.det(candidate)) < 0.0:
-        candidate = -candidate
-    u, _, vt2 = np.linalg.svd(candidate)
-    rotation = u @ np.diag([1.0, 1.0, float(np.linalg.det(u @ vt2))]) @ vt2
-
-    translation: np.ndarray | None = None
-    if use_translation:
-        # 堆叠成 (3n×3) 最小二乘（= 法方程 AᵀA t = Aᵀb）。
-        # ⚠ 别改回"逐行相加再解 3×3"：那样等于给每对**等权**，旋转角小的对没有信息却带进噪声；
-        # 实测杆臂误差中位大 1.4–3.5 倍，且与 cv2 的 PARK 方法（就是本法）不再逐位一致。
-        d_rows = np.vstack([a_matrix[:3, :3] - np.eye(3) for a_matrix in a_list])
-        d_rhs = np.concatenate(
-            [
-                rotation @ b_matrix[:3, 3] - a_matrix[:3, 3]
-                for a_matrix, b_matrix in zip(a_list, b_list, strict=True)
-            ]
-        )
-        translation, *_ = np.linalg.lstsq(d_rows, d_rhs, rcond=None)
-    return rotation, translation, relative, _axis_spread_deg(axes)
-
-
 def _rotation_axis(rotation: np.ndarray) -> np.ndarray:
     """旋转矩阵的转轴（单位向量）；无旋转返回零向量。"""
     vector = rotation_log(rotation)
@@ -944,36 +899,39 @@ def _rotation_axis(rotation: np.ndarray) -> np.ndarray:
     return vector / norm if norm > 1e-12 else np.zeros(3)
 
 
-def _motion_pairs(count: int, max_pairs: int) -> list[tuple[int, int]]:
+def _sample_pose_indices(rotations: Sequence[np.ndarray], max_pairs: int) -> list[int]:
+    """按累积转角均匀抽样位姿索引，使配对总数不超过 ``max_pairs``。
+
+    OpenCV ``calibrateHandEye`` 在内部枚举全部无序位姿对，因此须对长序列控制
+    输入位姿数上限；按累积转角抽样可在全程静止片段较长时仍优先覆盖有效旋转。
+    """
     if max_pairs < 1:
         raise ValueError("max_pairs 必须大于零")
-    total = count * (count - 1) // 2
-    stride = total // max_pairs + 1 if total > max_pairs else 1
-    pairs: list[tuple[int, int]] = []
-    row = 0
-    row_rank_start = 0
-    row_rank_end = count - 1
-    for rank in range(0, total, stride):
-        while rank >= row_rank_end:
-            row += 1
-            row_rank_start = row_rank_end
-            row_rank_end += count - row - 1
-        pairs.append((row, row + 1 + rank - row_rank_start))
-    return pairs
+    count = len(rotations)
+    max_poses = max(3, (1 + math.isqrt(1 + 8 * max_pairs)) // 2)
+    if count <= max_poses:
+        return list(range(count))
+
+    cumulative = [0.0]
+    for previous, current in pairwise(rotations):
+        cumulative.append(cumulative[-1] + rotation_angle_deg(previous.T @ current))
+    total_angle = cumulative[-1]
+    if total_angle <= 1e-6:
+        return [round(i * (count - 1) / (max_poses - 1)) for i in range(max_poses)]
+
+    selected: list[int] = []
+    for step in range(max_poses):
+        target = total_angle * step / (max_poses - 1)
+        index = min(count - 1, bisect_left(cumulative, target))
+        if not selected or index != selected[-1]:
+            selected.append(index)
+    if len(selected) < 3:
+        return [round(i * (count - 1) / (max_poses - 1)) for i in range(max_poses)]
+    return selected
 
 
 def _axis_spread_deg(axes: Sequence[np.ndarray]) -> float:
-    """一组转轴之间的最大夹角（度）。转轴是双向的，所以正负号不影响结果。
-
-    ⚠ 原来写成纯 Python 双重循环。``axes`` 的长度是通过 ``min_pair_rotation_deg``
-    过滤后剩下的运动对数，上限 ``MAX_MOTION_PAIRS = 2000``：200 个位姿 → 抽样后
-    约 1990 对 → 近 200 万次内层迭代，每次含 2 次 ``np.linalg.norm`` + 1 次
-    ``np.dot`` + ``acos``，按 ~6µs 算就是十几秒，而它在每次 ``solve_hand_eye``
-    里都无条件跑。这条判据本身是廉价的安全检查，不该是热点。
-
-    改成一次性向量化：归一化 → Gram 矩阵 → 取上三角 → arccos 取最大值。
-    数学上与原来逐对算的完全一致（同样的 ``|dot| / (|a||b|)``）。
-    """
+    """计算一组转轴之间的最大无向夹角（度）。"""
     if len(axes) < 2:
         return 0.0
     vectors = np.asarray(axes, dtype=np.float64).reshape(-1, 3)
@@ -986,11 +944,6 @@ def _axis_spread_deg(axes: Sequence[np.ndarray]) -> float:
     gram = np.abs(unit @ unit.T)
     upper = np.triu_indices(len(unit), k=1)
     return float(np.degrees(np.arccos(np.clip(gram[upper], -1.0, 1.0))).max())
-
-
-def relative_transform(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """相对位姿 ``T_a^{-1} T_b``（输入为 4×4）。"""
-    return np.linalg.inv(a) @ b
 
 
 def _quaternion_of(snapshot: TelemetryLike) -> tuple[float, float, float, float] | None:
@@ -1144,27 +1097,83 @@ def align_body_poses(
     return paired_board, paired_body
 
 
+def _collect_rotation_pairs(
+    sampled_body: Sequence[np.ndarray],
+    sampled_board: Sequence[np.ndarray],
+    min_pair_rotation_deg: float,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """构造满足最小旋转角门限的相对旋转对 ``(A_ij, B_ij)``。"""
+    a_rotations: list[np.ndarray] = []
+    b_rotations: list[np.ndarray] = []
+    for index in range(len(sampled_body)):
+        for other in range(index + 1, len(sampled_body)):
+            a_rot = sampled_body[other].T @ sampled_body[index]
+            if rotation_angle_deg(a_rot) < min_pair_rotation_deg:
+                continue
+            a_rotations.append(a_rot)
+            b_rotations.append(sampled_board[other] @ sampled_board[index].T)
+    return a_rotations, b_rotations
+
+
+def _compare_separable_methods(
+    sampled_body: Sequence[np.ndarray],
+    zero_translations: Sequence[np.ndarray],
+    sampled_board: Sequence[np.ndarray],
+    a_rotations: Sequence[np.ndarray],
+    b_rotations: Sequence[np.ndarray],
+    *,
+    primary_method: str,
+    primary_residual: float,
+) -> dict[str, float]:
+    """记录各可分离 OpenCV 手眼方法的旋转残差，供诊断对比。"""
+    import cv2
+
+    methods: dict[str, float] = {primary_method: primary_residual}
+    for alt_name in _ROTATION_HAND_EYE_METHOD_NAMES:
+        if alt_name == primary_method:
+            continue
+        try:
+            alt_raw, _ = cv2.calibrateHandEye(
+                sampled_body,
+                zero_translations,
+                sampled_board,
+                zero_translations,
+                method=_hand_eye_method_flag(alt_name, allow_coupled=False),
+            )
+        except cv2.error:
+            continue
+        alt_rotation = np.asarray(alt_raw, dtype=np.float64)
+        if _is_valid_rotation(alt_rotation):
+            alt_residual = _mean_rotation_residual_deg(a_rotations, b_rotations, alt_rotation)
+            if math.isfinite(alt_residual):
+                methods[alt_name] = alt_residual
+    return methods
+
+
 def run_extrinsics(
     *,
     board_poses: Sequence[tuple[float, np.ndarray, np.ndarray]],
-    body_poses: Sequence[np.ndarray] | np.ndarray,  # ndarray（逐帧堆叠）也收
+    body_poses: Sequence[np.ndarray] | np.ndarray,
     min_pair_rotation_deg: float = MIN_PAIR_ROTATION_DEG,
     min_axis_spread_deg: float = MIN_AXIS_SPREAD_DEG,
     max_pairs: int = MAX_MOTION_PAIRS,
+    method: str = "park",
 ) -> ExtrinsicsResult:
-    """手眼标定：``board_poses`` 与 ``body_poses`` 必须**逐项同时刻**。
+    """基于 OpenCV ``calibrateHandEye`` 估计旋转外参 ``R_bc``。
 
-    * ``board_poses``：``(时刻, rvec, tvec)``，PnP 给出的 ``T_cam_board``；
-    * ``body_poses``：机体旋转矩阵，用 :func:`align_body_poses` 按帧时刻重采样。
+    ``board_poses`` 为 ``(时刻, rvec, tvec)``（PnP 得到的 ``T_cam_board``），
+    ``body_poses`` 为同时刻的 3×3 机体旋转矩阵 ``R_world_body``（由
+    :func:`align_body_poses` 按帧时刻重采样）。
 
-    ⚠ 下面两件事都要做到，否则结果没有意义：
-    1. **一一对应**：遥测 10 Hz、画面 30 Hz，"第 i 条遥测配第 i 帧"是错的；
-    2. **时刻一致**：扣掉画面-遥测时间差 Δt，见 :func:`align_body_poses`。
-
-    运动对取所有 ``i < j``（超过 ``max_pairs`` 时按固定步长抽样，保证结果确定），
-    ``A`` 用遥测相对运动、``B`` 用 PnP 相对运动；方程与解法见 :func:`solve_hand_eye`。
-
+    主旋转估计仅使用旋转分量，传入零平移并限制使用旋转/平移可分离方法（默认
+    ``CALIB_HAND_EYE_PARK``），确保位置缺失或位置噪声不影响旋转结果。调用
+    OpenCV 前执行旋转幅值与多轴张角激励检查，并在 ``methods`` 中记录各可分离
+    方法的旋转残差对比。
     """
+    import cv2
+
+    _ensure_opencv_hand_eye()
+    primary_flag = _hand_eye_method_flag(method, allow_coupled=False)
     if len(board_poses) != len(body_poses):
         raise ValueError(
             f"棋盘格位姿（{len(board_poses)}）与机体位姿（{len(body_poses)}）数量不一致："
@@ -1173,89 +1182,145 @@ def run_extrinsics(
     if len(board_poses) < 3:
         raise ValueError(f"位姿太少（{len(board_poses)} < 3），至少需要 3 个不同位姿")
 
-    candidates = _motion_pairs(len(board_poses), max_pairs)
+    body_rotations = [np.asarray(pose, dtype=np.float64) for pose in body_poses]
+    if any(pose.shape != (3, 3) or not np.isfinite(pose).all() for pose in body_rotations):
+        raise ValueError("机体旋转必须为有限的 3×3 矩阵")
 
-    if any(np.asarray(pose).shape != (3, 3) for pose in body_poses):
-        raise ValueError("机体旋转必须为 3×3 矩阵")
-    body_inverse = [pose.T for pose in body_poses]
-    camera_pose = [_pose_matrix(rvec, tvec) for _, rvec, tvec in board_poses]
-    camera_inverse = [np.linalg.inv(item) for item in camera_pose]
+    indices = _sample_pose_indices(body_rotations, max_pairs)
+    sampled_body = [body_rotations[index] for index in indices]
+    sampled_board = [
+        _pose_matrix(board_poses[index][1], board_poses[index][2])[:3, :3] for index in indices
+    ]
+    if any(not np.isfinite(rotation).all() for rotation in sampled_board):
+        raise ValueError("棋盘格旋转矩阵包含非有限值")
 
-    a_list: list[np.ndarray] = []
-    b_list: list[np.ndarray] = []
-    for index, other in candidates:
-        a_matrix = body_inverse[other] @ body_poses[index]
-        b_matrix = camera_pose[other] @ camera_inverse[index]
-        if rotation_angle_deg(a_matrix[:3, :3]) < min_pair_rotation_deg:
-            continue
-        a_list.append(a_matrix)
-        b_list.append(b_matrix)
-
-    if len(a_list) < 3:
+    a_rotations, b_rotations = _collect_rotation_pairs(
+        sampled_body, sampled_board, min_pair_rotation_deg
+    )
+    if len(a_rotations) < 3:
         raise ValueError(
-            f"有效运动对不足（{len(a_list)} < 3）：旋转激励不够。采集时要让飞机绕**多根轴**"
-            "都转起来（俯仰/横滚/偏航），全程只平移是解不出来的"
+            f"有效运动对不足（{len(a_rotations)} < 3）：旋转激励不够。采集时要让飞机绕多根轴"
+            "转动（俯仰/横滚/偏航），仅平移无法唯一确定外参"
         )
-    rotation, _, relative_sv, axis_spread = solve_hand_eye(a_list, b_list, use_translation=False)
+    axis_spread = _axis_spread_deg([_rotation_axis(a_rot) for a_rot in a_rotations])
     if axis_spread < min_axis_spread_deg:
         raise ValueError(
             f"相对旋转轴过于单一（最大张角 {axis_spread:.1f}° < {min_axis_spread_deg}°）："
-            "所有运动对都绕同一根轴时解不唯一（OpenCV 文档同样要求至少 2 个不平行的"
-            "旋转轴），请重新采集"
+            "所有运动对绕同一根轴时解不唯一（至少需要 2 个不平行的旋转轴），请重新采集"
         )
 
-    residuals = [
-        rotation_angle_deg((a_matrix[:3, :3] @ rotation).T @ (rotation @ b_matrix[:3, :3]))
-        for a_matrix, b_matrix in zip(a_list[:50], b_list[:50], strict=True)
-    ]
-    mean_residual = float(np.mean(residuals)) if residuals else float("nan")
+    zero_translations = [np.zeros((3, 1), dtype=np.float64) for _ in indices]
+    try:
+        r_raw, _ = cv2.calibrateHandEye(
+            sampled_body,
+            zero_translations,
+            sampled_board,
+            zero_translations,
+            method=primary_flag,
+        )
+    except cv2.error as exc:
+        raise ValueError(f"OpenCV calibrateHandEye 求解失败: {exc}") from exc
+
+    rotation = np.asarray(r_raw, dtype=np.float64)
+    if not _is_valid_rotation(rotation):
+        raise ValueError("OpenCV calibrateHandEye 未返回有效旋转矩阵")
+    mean_residual = _mean_rotation_residual_deg(a_rotations, b_rotations, rotation)
+    if not math.isfinite(mean_residual):
+        raise ValueError("OpenCV calibrateHandEye 旋转残差非有限")
+
+    methods = _compare_separable_methods(
+        sampled_body,
+        zero_translations,
+        sampled_board,
+        a_rotations,
+        b_rotations,
+        primary_method=method,
+        primary_residual=mean_residual,
+    )
     return ExtrinsicsResult(
         r_bc=rotation,
-        pairs=len(a_list),
+        pairs=len(a_rotations),
         residual_rotation_deg=mean_residual,
         axis_spread_deg=axis_spread,
-        methods={"horaud": mean_residual, "relative_singular": relative_sv},
+        methods=methods,
+        method=method,
     )
 
 
-def estimate_translation_fixed_rotation(
+def estimate_translation_hand_eye(
     board_poses: Sequence[tuple[float, np.ndarray, np.ndarray]],
     body_poses: Sequence[np.ndarray],
-    r_bc: np.ndarray,
     *,
     max_pairs: int = MAX_MOTION_PAIRS,
+    method: str = "park",
 ) -> tuple[np.ndarray, float, int]:
-    """固定已标定旋转，以同时刻的棋盘格与机体位姿求平移供人工对比。"""
+    """以同时刻的完整机体与棋盘格位姿调用 OpenCV ``calibrateHandEye`` 估计平移。
+
+    在可用位置样本子集上重新求解 SE(3) 手眼外参并返回平移杆臂、平移方程残差与
+    配对数供人工对表；调用前检查 ``(R_a − I)`` 秩以拒绝单轴等平移不可观测几何。
+    """
+    import cv2
+
+    _ensure_opencv_hand_eye()
+    method_flag = _hand_eye_method_flag(method, allow_coupled=True)
     if len(board_poses) != len(body_poses) or len(board_poses) < 3:
         raise ValueError("translation_samples_insufficient")
     if any(np.asarray(pose).shape != (4, 4) for pose in body_poses):
         raise ValueError("机体位姿必须为 4×4 矩阵")
-    candidates = _motion_pairs(len(board_poses), max_pairs)
-    body_inverse = [np.linalg.inv(pose) for pose in body_poses]
-    camera_pose = [_pose_matrix(rvec, tvec) for _, rvec, tvec in board_poses]
-    camera_inverse = [np.linalg.inv(pose) for pose in camera_pose]
+
+    body_matrices = [np.asarray(pose, dtype=np.float64) for pose in body_poses]
+    if any(not np.isfinite(pose).all() for pose in body_matrices):
+        raise ValueError("translation_input_non_finite")
+
+    indices = _sample_pose_indices([pose[:3, :3] for pose in body_matrices], max_pairs)
+    sampled_body = [body_matrices[index] for index in indices]
+    sampled_camera = [
+        _pose_matrix(board_poses[index][1], board_poses[index][2]) for index in indices
+    ]
+    if any(not np.isfinite(pose).all() for pose in sampled_camera):
+        raise ValueError("translation_input_non_finite")
+
+    body_inverse = [np.linalg.inv(pose) for pose in sampled_body]
+    camera_inverse = [np.linalg.inv(pose) for pose in sampled_camera]
     relative_body: list[np.ndarray] = []
     relative_camera: list[np.ndarray] = []
-    for i, j in candidates:
-        body_relative = body_inverse[j] @ body_poses[i]
-        relative_body.append(body_relative)
-        relative_camera.append(camera_pose[j] @ camera_inverse[i])
+    for index in range(len(indices)):
+        for other in range(index + 1, len(indices)):
+            relative_body.append(body_inverse[other] @ sampled_body[index])
+            relative_camera.append(sampled_camera[other] @ camera_inverse[index])
     if not relative_body:
         raise ValueError("translation_samples_insufficient")
+
     matrix = np.vstack([item[:3, :3] - np.eye(3) for item in relative_body])
+    if int(np.linalg.matrix_rank(matrix)) < 3:
+        raise ValueError("translation_geometry_rank_deficient")
+
+    r_gripper2base = [pose[:3, :3] for pose in sampled_body]
+    t_gripper2base = [pose[:3, 3].reshape(3, 1) for pose in sampled_body]
+    r_target2cam = [pose[:3, :3] for pose in sampled_camera]
+    t_target2cam = [pose[:3, 3].reshape(3, 1) for pose in sampled_camera]
+    try:
+        r_raw, t_raw = cv2.calibrateHandEye(
+            r_gripper2base,
+            t_gripper2base,
+            r_target2cam,
+            t_target2cam,
+            method=method_flag,
+        )
+    except cv2.error as exc:
+        raise ValueError(f"translation_opencv_failed: {exc}") from exc
+
+    rotation = np.asarray(r_raw, dtype=np.float64)
+    translation = np.asarray(t_raw, dtype=np.float64).reshape(3)
+    if not _is_valid_rotation(rotation) or not np.isfinite(translation).all():
+        raise ValueError("translation_solution_non_finite")
+
     rhs = np.concatenate(
         [
-            r_bc @ camera[:3, 3] - body[:3, 3]
+            rotation @ camera[:3, 3] - body[:3, 3]
             for body, camera in zip(relative_body, relative_camera, strict=True)
         ]
     )
-    if not np.isfinite(matrix).all() or not np.isfinite(rhs).all():
-        raise ValueError("translation_input_non_finite")
-    translation, _, rank, _ = np.linalg.lstsq(matrix, rhs, rcond=None)
-    if rank < 3:
-        raise ValueError("translation_geometry_rank_deficient")
-    if not np.isfinite(translation).all():
-        raise ValueError("translation_solution_non_finite")
     residual = float(np.sqrt(np.mean((matrix @ translation - rhs) ** 2)))
     return translation, residual, len(relative_body)
 
@@ -1267,11 +1332,4 @@ def _pose_matrix(rvec: np.ndarray, tvec: np.ndarray) -> np.ndarray:
     matrix = np.eye(4)
     matrix[:3, :3] = rotation
     matrix[:3, 3] = np.asarray(tvec, dtype=np.float64).reshape(3)
-    return matrix
-
-
-def _pose_matrix_from_rotation(rotation: np.ndarray, translation: Sequence[float]) -> np.ndarray:
-    matrix = np.eye(4)
-    matrix[:3, :3] = rotation
-    matrix[:3, 3] = np.asarray(translation, dtype=np.float64).reshape(3)
     return matrix

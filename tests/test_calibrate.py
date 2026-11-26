@@ -30,7 +30,7 @@ from airdrop_calibration.algorithms import (
     board_object_points,
     detect_corners,
     estimate_lag_by_correlation,
-    estimate_translation_fixed_rotation,
+    estimate_translation_hand_eye,
     look_at_board,
     measure_frame_telemetry_lag,
     pattern_phase_ok,
@@ -44,7 +44,6 @@ from airdrop_calibration.algorithms import (
     run_extrinsics,
     run_intrinsics,
     solve_board_poses,
-    solve_hand_eye,
     telemetry_pose_at,
 )
 from airdrop_calibration.calibrate import calibrate
@@ -81,7 +80,7 @@ def _board_poses_from_cameras(
     ]
 
 
-def test_fixed_rotation_translation_recovers_truth_and_rejects_rank_deficiency() -> None:
+def test_hand_eye_translation_recovers_truth_and_rejects_rank_deficiency() -> None:
     rotation = rotation_z(23.0) @ rotation_x(-17.0)
     truth = np.array([0.12, -0.04, 0.08])
     x_true = np.eye(4)
@@ -93,9 +92,10 @@ def test_fixed_rotation_translation_recovers_truth_and_rejects_rank_deficiency()
     bodies = _bodies_with_real_translation(27)
     board = [np.linalg.inv(x_true) @ np.linalg.inv(body) @ board_world for body in bodies]
     poses = _board_poses_from_cameras(board)
-    estimate, _, pairs = estimate_translation_fixed_rotation(poses, bodies, rotation)
+    estimate, residual, pairs = estimate_translation_hand_eye(poses, bodies)
     assert estimate == pytest.approx(truth, abs=1e-9)
-    assert pairs > 0
+    assert residual < 1e-9
+    assert pairs == len(bodies) * (len(bodies) - 1) // 2
 
     yaw_bodies = []
     for index in range(6):
@@ -105,12 +105,10 @@ def test_fixed_rotation_translation_recovers_truth_and_rejects_rank_deficiency()
         yaw_bodies.append(body)
     yaw_board = [np.linalg.inv(x_true) @ np.linalg.inv(body) @ board_world for body in yaw_bodies]
     with pytest.raises(ValueError, match="rank_deficient"):
-        estimate_translation_fixed_rotation(
-            _board_poses_from_cameras(yaw_board), yaw_bodies, rotation
-        )
+        estimate_translation_hand_eye(_board_poses_from_cameras(yaw_board), yaw_bodies)
 
 
-def test_fixed_rotation_translation_accepts_two_small_angle_pairs() -> None:
+def test_hand_eye_translation_accepts_small_angle_three_poses() -> None:
     rotation = rotation_z(18.0) @ rotation_y(-7.0)
     truth = np.array([0.12, -0.04, 0.08])
     x_true = np.eye(4)
@@ -125,11 +123,11 @@ def test_fixed_rotation_translation_accepts_two_small_angle_pairs() -> None:
         body[:3, 3] = [0.2 * index, -0.1 * index, 0.05 * index]
         bodies.append(body)
     board = [np.linalg.inv(x_true) @ np.linalg.inv(body) @ board_world for body in bodies]
-    estimate, _, pairs = estimate_translation_fixed_rotation(
-        _board_poses_from_cameras(board), bodies, rotation, max_pairs=2
+    estimate, _, pairs = estimate_translation_hand_eye(
+        _board_poses_from_cameras(board), bodies, max_pairs=2
     )
-    assert pairs == 2
-    assert estimate == pytest.approx(truth, abs=1e-9)
+    assert pairs == 3
+    assert estimate == pytest.approx(truth, abs=1e-6)
 
 
 def test_invalid_position_fields_preserve_valid_quaternion() -> None:
@@ -282,20 +280,26 @@ def test_intrinsics_uses_more_than_sixty_cached_views() -> None:
     assert result.camera_matrix[1, 1] == pytest.approx(TRUE_FY, rel=0.02)
 
 
-def test_motion_pair_sampling_preserves_order_without_quadratic_candidates() -> None:
-    """抽样仍等价于旧字典序步长，同时大 N 不先构造全部配对。"""
-    from airdrop_calibration.algorithms import _motion_pairs as sampled_pairs
+def test_pose_sampling_caps_pairs_and_covers_active_motion() -> None:
+    """长序列按累积转角抽样，控制 OpenCV 内部配对数并优先覆盖有效旋转段。"""
+    from airdrop_calibration.algorithms import _sample_pose_indices
 
-    for count in range(16):
-        all_pairs = [
-            (first, second) for first in range(count) for second in range(first + 1, count)
-        ]
-        for maximum in (1, 2, 8, 2_000):
-            stride = len(all_pairs) // maximum + 1 if len(all_pairs) > maximum else 1
-            assert sampled_pairs(count, maximum) == all_pairs[::stride]
-    large_pairs = sampled_pairs(100_000, 2_000)
-    assert len(large_pairs) <= 2_000
-    assert large_pairs[0] == (0, 1)
+    small = [rotation_z(float(index * 5)) for index in range(12)]
+    assert _sample_pose_indices(small, 2_000) == list(range(12))
+
+    stationary_then_moving = [np.eye(3) for _ in range(400)] + [
+        rotation_z(float(index * 2)) for index in range(200)
+    ]
+    indices = _sample_pose_indices(stationary_then_moving, 2_000)
+    assert indices == sorted(set(indices))
+    assert len(indices) * (len(indices) - 1) // 2 <= 2_000
+    assert indices[0] == 0
+    assert indices[-1] == len(stationary_then_moving) - 1
+    active = [index for index in indices if index >= 400]
+    assert len(active) >= len(indices) - 2
+
+    with pytest.raises(ValueError, match="max_pairs"):
+        _sample_pose_indices(small, 0)
 
 
 def test_detect_corners_finds_rendered_board() -> None:
@@ -656,19 +660,6 @@ def body_pose_from_board(board_pose: np.ndarray, x_true: np.ndarray) -> np.ndarr
     return np.linalg.inv(board_pose) @ np.linalg.inv(x_true)
 
 
-def _motion_pairs(
-    bodies: Sequence[np.ndarray], cameras: Sequence[np.ndarray]
-) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """``A_ij = G_j⁻¹G_i``（遥测）、``B_ij = P_jP_i⁻¹``（PnP）——与 run_extrinsics 一致。"""
-    a_list: list[np.ndarray] = []
-    b_list: list[np.ndarray] = []
-    for i in range(len(bodies)):
-        for j in range(i + 1, len(bodies)):
-            a_list.append(np.linalg.inv(bodies[j]) @ bodies[i])
-            b_list.append(cameras[j] @ np.linalg.inv(cameras[i]))
-    return a_list, b_list
-
-
 def _board_views(
     count: int = 24,
     distance: float = 0.55,
@@ -713,53 +704,124 @@ def _random_rotations(count: int, seed: int) -> list[np.ndarray]:
     return rotations
 
 
-# 多组种子：解法的"零空间符号"曾出过 bug（真值在零空间里，却解出精确 180° 的那个版本），
-# 单组数据有 50% 概率蒙对，所以这里跑多组。
 @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
-def test_solver_recovers_known_transform(seed: int) -> None:
-    """``A`` 来遥测、``B`` 来 PnP 时，``AX=XB`` 应当解到机器精度。"""
+@pytest.mark.parametrize("method", ["park", "horaud", "tsai"])
+def test_opencv_hand_eye_recovers_known_transform(seed: int, method: str) -> None:
+    """``G = T_world_body``、``P = T_cam_board`` 时，OpenCV 手眼求解应当精确复原真值。"""
     x_true = true_x_matrix()
     rng = np.random.default_rng(seed)
     bodies = []
     for rotation in _random_rotations(12, seed):
         matrix = np.eye(4)
         matrix[:3, :3] = rotation
-        matrix[:3, 3] = rng.normal(scale=0.3, size=3)  # 机体位置是独立量
+        matrix[:3, 3] = rng.normal(scale=0.3, size=3)
         bodies.append(matrix)
     cameras = [np.linalg.inv(x_true) @ np.linalg.inv(g) for g in bodies]
-    a_list, b_list = _motion_pairs(bodies, cameras)
+    board_poses = _board_poses_from_cameras(cameras)
 
-    rotation, translation, smallest, spread = solve_hand_eye(a_list, b_list)
-    assert smallest < 1e-9, f"激励充足时最小奇异值应接近 0，实际 {smallest}"
-    assert spread > 15.0
-    assert translation is not None
-    assert np.allclose(rotation, true_r_bc(), atol=1e-9), np.abs(rotation - true_r_bc()).max()
-    assert np.allclose(translation, TRUE_T_BC, atol=1e-9), np.abs(translation - TRUE_T_BC).max()
+    extrinsics = run_extrinsics(
+        board_poses=board_poses,
+        body_poses=[pose[:3, :3] for pose in bodies],
+        method=method,
+    )
+    assert extrinsics.ok
+    assert extrinsics.method == method
+    assert extrinsics.axis_spread_deg > 15.0
+    assert extrinsics.residual_rotation_deg < 1e-5
+    assert set(extrinsics.methods) >= {"park", "horaud", "tsai"}
+    assert np.allclose(extrinsics.r_bc, true_r_bc(), atol=1e-6)
+
+    translation, residual, pairs = estimate_translation_hand_eye(board_poses, bodies, method=method)
+    assert pairs == len(bodies) * (len(bodies) - 1) // 2
+    assert residual < 1e-9
+    assert np.allclose(translation, TRUE_T_BC, atol=1e-8)
+
+
+def test_opencv_hand_eye_handles_noise_and_validates_methods_and_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """含噪场景下保持稳定，拒绝非法方法，并在缺少绑定时显式报错。"""
+    x_true = true_x_matrix()
+    board_world = np.eye(4)
+    board_world[:3, :3] = rotation_y(17.0)
+    board_world[:3, 3] = [1.8, -0.6, 0.4]
+    rng = np.random.default_rng(19)
+    bodies = []
+    board_poses = []
+    for index in range(30):
+        body = np.eye(4)
+        body[:3, :3] = (
+            rotation_z(30.0 * math.sin(index * 0.17))
+            @ rotation_y(20.0 * math.cos(index * 0.13))
+            @ rotation_x(25.0 * math.sin(index * 0.21))
+        )
+        body[:3, 3] = [
+            0.25 * math.sin(index * 0.11),
+            0.25 * math.cos(index * 0.15),
+            -0.5 + 0.1 * math.sin(index * 0.09),
+        ]
+        camera = np.linalg.inv(x_true) @ np.linalg.inv(body) @ board_world
+        noisy_body = body.copy()
+        noisy_body[:3, :3] = (
+            body[:3, :3] @ cv2.Rodrigues(rng.normal(scale=math.radians(0.4), size=3))[0]
+        )
+        noisy_body[:3, 3] = body[:3, 3] + rng.normal(scale=0.03, size=3)
+        noisy_cam_rot = (
+            camera[:3, :3] @ cv2.Rodrigues(rng.normal(scale=math.radians(0.4), size=3))[0]
+        )
+        noisy_cam_t = camera[:3, 3] + rng.normal(scale=0.005, size=3)
+        bodies.append(noisy_body)
+        board_poses.append((float(index), cv2.Rodrigues(noisy_cam_rot)[0], noisy_cam_t))
+
+    extrinsics = run_extrinsics(
+        board_poses=board_poses, body_poses=[pose[:3, :3] for pose in bodies]
+    )
+    assert rotation_angle_deg(extrinsics.r_bc.T @ true_r_bc()) < 2.0
+    translation, _, _ = estimate_translation_hand_eye(board_poses, bodies)
+    assert float(np.linalg.norm(translation - TRUE_T_BC)) < 0.08
+
+    with pytest.raises(ValueError, match="不支持的手眼标定方法"):
+        run_extrinsics(
+            board_poses=board_poses,
+            body_poses=[pose[:3, :3] for pose in bodies],
+            method="daniilidis",
+        )
+
+    monkeypatch.delattr(cv2, "calibrateHandEye")
+    with pytest.raises(RuntimeError, match=r"opencv-python>=5\.1\.0\.95"):
+        run_extrinsics(board_poses=board_poses, body_poses=[pose[:3, :3] for pose in bodies])
+    with pytest.raises(RuntimeError, match=r"opencv-python>=5\.1\.0\.95"):
+        estimate_translation_hand_eye(board_poses, bodies)
 
 
 def test_body_pose_must_come_from_telemetry() -> None:
-    """反例固化：机体位姿若由棋盘格位姿左乘常量导出，就解不出真值。
-
-    这不是"板子没转"（板子固定、飞机在动时姿态当然在变），而是把未知量当已知量用。
-    """
+    """反例固化：机体位姿若由棋盘格位姿左乘常量导出，就解不出真值。"""
     x_true = true_x_matrix()
     rng = np.random.default_rng(7)
     cameras = []
-    for index, rotation in enumerate(_random_rotations(10, 7)):
+    for rotation in _random_rotations(10, 7):
         matrix = np.eye(4)
         matrix[:3, :3] = rotation
         matrix[:3, 3] = rng.normal(scale=0.3, size=3)
         cameras.append(matrix)
     bodies = [x_true @ p for p in cameras]  # 错误方向：G = X·P
-    a_list, b_list = _motion_pairs(bodies, cameras)
-    rotation, *_ = solve_hand_eye(a_list, b_list)
-    error = rotation_angle_deg(rotation.T @ true_r_bc())
-    assert error > 10.0, f"错误构造居然解出了真值（误差 {error:.3f}°），用例失效"
+    board_poses = _board_poses_from_cameras(cameras)
+    body_rotations = [pose[:3, :3] for pose in bodies]
+    # PARK 对该退化构造返回反射矩阵（det=-1），由有效性校验显式拒绝
+    with pytest.raises(ValueError, match="有效旋转矩阵"):
+        run_extrinsics(board_poses=board_poses, body_poses=body_rotations, method="park")
+    for method in ("horaud", "tsai"):
+        extrinsics = run_extrinsics(
+            board_poses=board_poses, body_poses=body_rotations, method=method
+        )
+        error = rotation_angle_deg(extrinsics.r_bc.T @ true_r_bc())
+        assert error > 10.0, f"{method} 在错误构造下居然解出了真值（误差 {error:.3f}°）"
 
 
-def test_solver_requires_pairs() -> None:
-    with pytest.raises(ValueError, match="运动对数量不足"):
-        solve_hand_eye([np.eye(4)], [np.eye(4)])
+def test_extrinsics_requires_at_least_three_poses() -> None:
+    poses = [(0.0, np.zeros((3, 1)), np.zeros(3)), (1.0, np.zeros((3, 1)), np.zeros(3))]
+    with pytest.raises(ValueError, match="位姿太少"):
+        run_extrinsics(board_poses=poses, body_poses=[np.eye(3), np.eye(3)])
 
 
 def test_extrinsics_rejects_single_rotation_axis() -> None:
@@ -1460,6 +1522,9 @@ def test_calibrate_payload_records_lever_arm_against_measured_value(
     # 1) 标定文件里的 t_bc 恒为尺量值（georef 读的就是这个字段）
     assert payload["t_bc"] == list(measured)
     assert payload["meta"]["extrinsics"]["t_bc_source"] == "measured"
+    assert payload["meta"]["extrinsics"]["backend"] == "opencv"
+    assert payload["meta"]["extrinsics"]["method"] == "park"
+    assert "park" in payload["meta"]["extrinsics"]["methods"]
     arm = payload["meta"]["translation_diagnostic"]
     assert arm["measured"] == list(measured)
     assert payload["meta"]["extrinsics"]["mode"] == "rotation_only"

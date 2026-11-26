@@ -17,7 +17,7 @@ from .algorithms import (
     align_body_poses,
     board_object_points,
     detect_corners,
-    estimate_translation_fixed_rotation,
+    estimate_translation_hand_eye,
     measure_frame_telemetry_lag,
     run_extrinsics,
     run_intrinsics_from_corners,
@@ -373,10 +373,9 @@ def calibrate(  # noqa: PLR0912 - 三步流水线保留清晰的失败分支
                         translation_estimate,
                         translation_residual,
                         translation_pairs,
-                    ) = estimate_translation_fixed_rotation(
+                    ) = estimate_translation_hand_eye(
                         position_board,
                         position_body,
-                        extrinsics.r_bc,
                         max_pairs=MAX_MOTION_PAIRS,
                     )
                     translation_status, translation_reason = "estimated", None

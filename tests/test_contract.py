@@ -432,12 +432,15 @@ def test_main_uses_explicit_paths_from_an_unrelated_working_directory(
 
 def test_known_handeye_and_received_lag_contract() -> None:
     """已知 SE(3) 手眼解与 received 时间轴延时保持原有数值约定。"""
+    import cv2
+
     from airdrop_calibration.algorithms import (
+        estimate_translation_hand_eye,
         measure_frame_telemetry_lag,
         rotation_x,
         rotation_y,
         rotation_z,
-        solve_hand_eye,
+        run_extrinsics,
     )
     from airdrop_calibration.models import Telemetry
 
@@ -451,11 +454,16 @@ def test_known_handeye_and_received_lag_contract() -> None:
         body[:3, 3] = (index * 0.03, (index % 3) * 0.02, -index * 0.01)
         bodies.append(body)
     cameras = [np.linalg.inv(true_x) @ np.linalg.inv(body) for body in bodies]
-    a_list = [np.linalg.inv(bodies[j]) @ bodies[i] for i in range(8) for j in range(i + 1, 8)]
-    b_list = [cameras[j] @ np.linalg.inv(cameras[i]) for i in range(8) for j in range(i + 1, 8)]
-    rotation, translation, _, _ = solve_hand_eye(a_list, b_list)
-    assert translation is not None
-    assert np.allclose(rotation, true_x[:3, :3], atol=1e-8)
+    board_poses = [
+        (float(index), cv2.Rodrigues(camera[:3, :3])[0], camera[:3, 3])
+        for index, camera in enumerate(cameras)
+    ]
+    extrinsics = run_extrinsics(
+        board_poses=board_poses, body_poses=[body[:3, :3] for body in bodies]
+    )
+    translation, _, _ = estimate_translation_hand_eye(board_poses, bodies)
+    assert extrinsics.method == "park"
+    assert np.allclose(extrinsics.r_bc, true_x[:3, :3], atol=1e-6)
     assert np.allclose(translation, true_x[:3, 3], atol=1e-8)
 
     count = 90

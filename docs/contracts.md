@@ -48,8 +48,8 @@ TS 帧索引可将 `storage` 设为 `ts`，此时 `filename` 指向 `video/segme
 | `telemetry_lag` | 帧接收时刻相对四元数接收参照的有效对齐量，秒；无有效估计时为 null |
 
 标定报告在 `meta` 中记录版本、来源、单位、坐标约定及内参/时间差/手眼质量信息。
-`t_bc` 始终使用尺量值；地面旋转标定先仅以四元数估计 `R_bc` 和延迟，默认可选地用位置源时标诊断平移杆臂，`--no-estimate-translation` 可关闭。
-该估计固定已求得的旋转，在 `meta.translation_diagnostic` 展示估计值、尺量值、逐轴差和差值距离供人工对比，不写入 `t_bc`，不作位置可信度判断。
+`t_bc` 始终使用尺量值；地面旋转标定先仅以四元数通过 `cv2.calibrateHandEye` 估计 `R_bc` 和延迟，默认可选地用位置源时标诊断平移杆臂，`--no-estimate-translation` 可关闭。
+该诊断在可用位置子集上调用 `cv2.calibrateHandEye` 独立求解 SE(3) 手眼平移，在 `meta.translation_diagnostic` 展示估计值、尺量值、逐轴差和差值距离供人工对比，不改写顶层 `R_bc` 或 `t_bc`，不作位置可信度判断。
 `meta.translation_diagnostic` 记录 `status`、`reason`、`measured`、`estimated`、`delta_xyz_m`、`delta_m`、`residual_m` 和 `pairs`。位置不可用或平移方程不可解时给出跳过原因。来源标注必须区分实际标定结果与
 `CameraConfig` 推导的模拟参数；模型推导值不代表实测相机或链路已经标定。
 运行包要求有效的 `R_bc`，缺失或 null 不按默认安装角认定为已标定。
